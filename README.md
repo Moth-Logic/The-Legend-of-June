@@ -17,7 +17,7 @@ proyectiles, atacá con la espada y sobreviví oleadas cada vez más difíciles.
 
 ## Cómo se juega
 
-- 10 puntos de vida, dibujados como `[##########]`; cada golpe quita uno.
+- 25 puntos de vida, dibujados como `[#########################]`; cada golpe quita uno.
 - Al morir, un enemigo puede soltar un corazón que recupera vida.
 - El jefe final tiene un 10% de probabilidad de soltar un corazón cada vez que recibe un golpe.
 - Tres tipos de enemigo: soldados, arqueros y magos.

@@ -26,22 +26,31 @@
 
 // CONSTANTES DEL JUEGO
 // Pantalla: el juego necesita una terminal de al menos 80x24 (PANT_W x PANT_H).
-// La arena (60x20 celdas) se dibuja con su esquina en (ARENA_X, ARENA_Y); las
-// filas de arriba y de abajo quedan libres para el HUD.
+// La arena (90x30 celdas) es mas grande que la pantalla: se ve a traves de una
+// camara de VISTA_W x VISTA_H celdas que sigue al jugador y queda dentro de los
+// bordes del mapa. La vista empieza en (ARENA_X, ARENA_Y); las filas de arriba y
+// de abajo quedan libres para el HUD.
 // FP_BITS: posiciones y velocidades son enteros de 32 bits en punto fijo con
 // 8 bits fraccionarios (256 = 1 celda). No se usa punto flotante.
 // MAX_ENT: tope de enemigos, de proyectiles y de corazones (arreglos fijos).
 // NS_CUADRO: 33.3 ms por cuadro = 30 cuadros por segundo.
-const int ARENA_W = 60;
-const int ARENA_H = 20;
+const int ARENA_W = 90;
+const int ARENA_H = 30;
 const int PANT_W = 80;
 const int PANT_H = 24;
-const int ARENA_X = 10;
-const int ARENA_Y = 2;
+const int ARENA_X = 0;
+const int ARENA_Y = 3;
+const int VISTA_W = 80;
+const int VISTA_H = 19;
 const int FP_BITS = 8;
 const int MAX_ENT = 64;
 const int NUM_MAPAS = 15;
 const long NS_CUADRO = 33333333L;
+// Password y modo debug: tope de caracteres y tope de seguridad para oleadas
+// enormes (evita desbordes en los calculos de 64 bits).
+const int MAX_PASSWORD = 24;
+const int MAX_BUFFER_TECLAS = 64;
+const long long WAVE_MAX = 1000000000000LL;
 
 // Valores de combate (en cuadros salvo que se diga otra cosa):
 //  - VIDA_JUGADOR / INMUNE_JUGADOR: vida inicial y cuadros de invulnerabilidad tras un golpe.
@@ -51,7 +60,12 @@ const long NS_CUADRO = 33333333L;
 //    (la terminal no avisa cuando se suelta, solo repite la tecla).
 //  - ATURDIR_CUADROS / EMPUJE_CELDAS: aturdimiento y empuje del enemigo que toca al jugador.
 //  - DESVIO_CUADROS: cuadros que un enemigo trabado rodea un obstaculo.
-const int VIDA_JUGADOR = 10;
+// Balance global: vida maxima del jugador = vida base original x 2.5 (+150%).
+// Se calcula una sola vez; las mejoras (M_NUCLEO) parten de este valor y suman
+// solo su propio incremento, sin volver a aplicar el multiplicador.
+const int VIDA_JUGADOR_BASE = 10;
+const int VIDA_JUGADOR_MULT_PCT = 250;
+const int VIDA_JUGADOR = VIDA_JUGADOR_BASE * VIDA_JUGADOR_MULT_PCT / 100;
 const int INMUNE_JUGADOR = 30;
 const int GOLPE_DURACION = 4;
 const int GOLPE_ESPERA = 10;
@@ -65,7 +79,7 @@ const int DESVIO_CUADROS = 45;
 // Corazones: probabilidad (%) de que un enemigo muerto suelte uno, cuadros que
 // dura en el suelo y cuadros finales en los que parpadea.
 const int PROB_CORAZON = 25;      // % de probabilidad de que un enemigo suelte un corazon
-const int PROB_CORAZON_JEFE = 10; // % de probabilidad de que el jefe suelte un corazon al ser golpeado
+const int PROB_CORAZON_JEFE = 20; // % de probabilidad de que el jefe suelte un corazon al ser golpeado
 const int VIDA_CORAZON = 450;     // cuadros que dura un corazon en el suelo (15 s)
 const int CORAZON_PARPADEA = 90;  // en los ultimos cuadros el corazon parpadea
 // Mejoras: la tienda aparece cada RONDAS_POR_TIENDA rondas completadas y el escudo
@@ -80,8 +94,57 @@ const int ESCUDO_RECARGA = 300;
 const int NUM_JEFES = 6;
 const int HITOS_JEFE[NUM_JEFES] = { 5, 10, 15, 20, 25, 30 };
 
+// Encuentro de jefes configurado desde el menu debug.
+enum EncuentroDebug { ENC_NORMAL, ENC_SELECCION, ENC_ALEATORIO, ENC_ALEATORIO_MULTI };
+
+// MODOS DE JUEGO
+// Historia: recorrido fijo de 6 jefes con final despues del ultimo.
+// Purgatorio: supervivencia sin fin; los jefes se repiten y la dificultad sube.
+enum ModoJuego { MODO_HISTORIA, MODO_PURGATORIO };
+
+// Purgatorio: un jefe aparece cada HITO_JEFE_PURGATORIO oleadas, elegido al azar
+// entre los 5 jefes normales (el jefe final solo existe en Historia).
+const int HITO_JEFE_PURGATORIO = 5;
+const int POOL_JEFES_PURGATORIO = 5;
+
+// JEFES SIMULTANEOS
+// Parametros faciles de ajustar: cuantos jefes pueden salir a la vez y con que
+// probabilidad aparecen acompanantes en un encuentro.
+const int MAX_JEFES_SIMULTANEOS = 3;
+const int MAX_BARRAS_JEFE = MAX_JEFES_SIMULTANEOS;
+// Historia: solo hay acompanantes desde la oleada 10 y 20, y nunca con el jefe
+// final. Los acompanantes son jefes ya vencidos (no se saltan hitos).
+const int HIST_PROB_DOBLE = 35;          // % por encuentro desde HIST_OLEADA_DOBLE_MIN
+const int HIST_PROB_TRIPLE = 15;         // % por encuentro desde HIST_OLEADA_TRIPLE_MIN
+const int HIST_OLEADA_DOBLE_MIN = 10;
+const int HIST_OLEADA_TRIPLE_MIN = 20;
+// Purgatorio: la probabilidad de doble/triple jefe sube con la oleada.
+const int PURG_PROB_DOBLE_BASE = 20;     // % en el primer jefe
+const int PURG_PROB_DOBLE_INC = 1;       // +% por oleada
+const int PURG_PROB_DOBLE_MAX = 70;
+const int PURG_OLEADA_TRIPLE = 20;       // recien desde esta oleada puede salir triple
+const int PURG_PROB_TRIPLE_BASE = 10;    // % base al llegar a PURG_OLEADA_TRIPLE
+const int PURG_PROB_TRIPLE_INC = 1;      // +% por oleada encima del umbral
+const int PURG_PROB_TRIPLE_MAX = 40;
+// Purgatorio: vida de los jefes = 100% + 2% por oleada (tope 300%).
+const int PURG_VIDA_JEFE_BASE = 100;
+const int PURG_VIDA_JEFE_POR_OLEADA = 2;
+const int PURG_VIDA_JEFE_MAX = 300;
+// Purgatorio: el golpe de los enemigos sube a 2 y a 3 en estas oleadas.
+const int PURG_DANO2_OLEADA = 20;
+const int PURG_DANO3_OLEADA = 45;
+
+// Balance global: vida base de cada jefe = max(1, original - 5). Se guarda el
+// valor original y se deriva una sola vez; Purgatorio y los encuentros multiples
+// escalan desde esta vida base ya ajustada.
+const int REDUCCION_VIDA_JEFE = 5;
+inline constexpr int vidaBaseJefe(int original) {
+    return (original - REDUCCION_VIDA_JEFE < 1) ? 1 : original - REDUCCION_VIDA_JEFE;
+}
+
 // Jefe original: arena boss.txt, lluvia de 3 flechas y bombas con aviso.
-const int VIDA_JEFE = 60;
+const int VIDA_JEFE_ORIGINAL = 20;
+const int VIDA_JEFE = vidaBaseJefe(VIDA_JEFE_ORIGINAL);
 const int JEFE_ESPERA_DISPARO = 90;   // cuadros entre lluvias de flechas (3 s)
 const int JEFE_ESPERA_BOMBA = 240;    // cuadros entre bombas (8 s)
 const int JEFE_FLECHAS = 3;
@@ -92,7 +155,8 @@ const int BOMBA_RADIO = 2;            // radio en celdas (cuadrado de 5x5)
 
 // Serpiente: el cuerpo son celdas del historial de la cabeza. Cada PASO cuadros
 // avanza una celda; al perder vida acelera (PASO baja hasta SERPIENTE_PASO_MIN).
-const int VIDA_SERPIENTE = 30;
+const int VIDA_SERPIENTE_ORIGINAL = 30;
+const int VIDA_SERPIENTE = vidaBaseJefe(VIDA_SERPIENTE_ORIGINAL);
 const int SERPIENTE_LARGO = 9;
 const int SERPIENTE_LARGO_MAX = 20;
 const int SERPIENTE_PASO = 6;
@@ -100,32 +164,36 @@ const int SERPIENTE_PASO_MIN = 2;
 const int SERPIENTE_HISTORIAL = 64;
 
 // La Copia: imita al jugador (misma velocidad base) y embiste con la espada.
-const int VIDA_COPIA = 20;
+const int VIDA_COPIA_ORIGINAL = 20;
+const int VIDA_COPIA = vidaBaseJefe(VIDA_COPIA_ORIGINAL);
 const int COPIA_ESPERA_EMBESTIDA = 70;
 const int COPIA_EMBESTIDA = 12;
 
 // Mago Mimico: 1 real + 3 copias, todas identicas. El real brilla un cuadro
 // cada MIMICO_PISTA cuadros (pista sutil) y clona de nuevo periodicamente.
-const int VIDA_MIMICO = 16;
+const int VIDA_MIMICO_ORIGINAL = 16;
+const int VIDA_MIMICO = vidaBaseJefe(VIDA_MIMICO_ORIGINAL);
 const int MIMICO_COPIAS = 3;
 const int MIMICO_CLONA = 300;
 const int MIMICO_PISTA = 90;
 
 // Robot: teletransporte con aviso (ROBOT_AVISO cuadros) y recarga larga.
-const int VIDA_ROBOT = 40;
+const int VIDA_ROBOT_ORIGINAL = 40;
+const int VIDA_ROBOT = vidaBaseJefe(VIDA_ROBOT_ORIGINAL);
 const int ROBOT_AVISO = 28;
 const int ROBOT_RECARGA = 150;
 const int ROBOT_DISPARO = 55;
 
 // El Juego: corazon fijo en el centro y muros hostiles que se mueven y disparan.
-const int VIDA_CORAZON_JUEGO = 50;
+const int VIDA_CORAZON_JUEGO_ORIGINAL = 50;
+const int VIDA_CORAZON_JUEGO = vidaBaseJefe(VIDA_CORAZON_JUEGO_ORIGINAL);
 const int MAX_MUROS = 4;
 const int MURO_DISPARO = 70;
 const int MURO_ANCHO = 2;
 const int MAX_AVISOS = 8;
 
 // Cine del jefe final: cuadros por linea de dialogo y pausas dramaticas.
-const int CINE_LINEA = 80;            // tiempo entre lineas (2.6 s)
+const int CINE_LINEA = 120;            // tiempo entre lineas (2.6 s)
 const int CINE_ENTRADA = 45;          // silencio antes de la primera linea
 const int CINE_FUNDIDO = 60;          // cuadros que tardan las paredes en volverse rojas
 const int CINE_ANTES_DEL_COMBATE = 70;
@@ -156,10 +224,42 @@ enum EstadoEnemigo { PERSEGUIR, DISPARAR, HERIDO };
 // Identificador de cada jefe del recorrido (el orden es el de los hitos).
 enum JefeId { JEFE_ORIGINAL, JEFE_SERPIENTE, JEFE_COPIA, JEFE_MIMICO, JEFE_ROBOT, JEFE_JUEGO };
 
+// Registro de jefes: nombre y descripcion corta para el menu debug y el HUD.
+inline const char* nombreJefe(int id) {
+    static const char* nombres[NUM_JEFES] = {
+        "El Guardian", "La Serpiente", "La Copia", "El Mago Mimico", "El Robot", "EL JUEGO"
+    };
+    return (id >= 0 && id < NUM_JEFES) ? nombres[id] : "?";
+}
+
+inline const char* descripcionJefe(int id) {
+    static const char* desc[NUM_JEFES] = {
+        "Lluvia de flechas y bombas con aviso",
+        "Cuerpo largo que acelera al ser herido",
+        "Reflejo del jugador que embiste con espada",
+        "Mago real entre copias identicas",
+        "Se teletransporta y dispara con aviso",
+        "Corazon fijo y muros hostiles (final)"
+    };
+    return (id >= 0 && id < NUM_JEFES) ? desc[id] : "";
+}
+
 // Un enemigo es "jefe" si tiene IA propia (no la generica de Enemigos) o si es
 // el corazon del juego. Sirve para separar el trato especial en colisiones.
 inline bool esTipoJefe(int t) {
     return t == JEFE || t == COPIA || t == MIMICO || t == ROBOT || t == CORAZON_JUEGO;
+}
+
+// Relaciona el tipo de entidad de un jefe con su JefeId (-1 si no es jefe).
+inline int idJefeDeTipo(int t) {
+    switch (t) {
+    case JEFE:         return JEFE_ORIGINAL;
+    case COPIA:        return JEFE_COPIA;
+    case MIMICO:       return JEFE_MIMICO;
+    case ROBOT:        return JEFE_ROBOT;
+    case CORAZON_JUEGO: return JEFE_JUEGO;
+    default:           return -1;
+    }
 }
 
 // Comando: lo que el Input Handler le entrega al Game Engine (accion + direccion).
@@ -243,7 +343,7 @@ public:
     void guardar(int tecla);
     int siguiente();
 private:
-    int datos[8];
+    int datos[MAX_BUFFER_TECLAS];
     int inicio = 0;
     int cantidad = 0;
 };
@@ -260,6 +360,8 @@ public:
     void iniciar();
     void cerrar();
     std::vector<Comando> leerComandos();
+    // Teclas crudas para las pantallas que necesitan texto (password y debug).
+    std::vector<int> leerTeclas();
 private:
     KeyboardReader teclado;
     InputBuffer cola;
@@ -324,10 +426,38 @@ public:
     int oferta(int i) const { return ofertas[i]; }
     bool elegir(int i, EfectosMejoras& fx);
     static void aplicarMejora(int tipo, EfectosMejoras& fx);
+    // El menu debug aplica mejoras sin comprarlas; se marcan para que la tienda
+    // no vuelva a ofrecerlas durante esa partida.
+    void marcarAdquirida(int t) { if (t >= 0 && t < M_TOTAL) adquiridas[t] = true; }
 private:
     bool abierta = false;
     bool adquiridas[M_TOTAL] = {};
     std::vector<int> ofertas;
+};
+
+// Configuracion del menu debug (MothLogic). Vive en el GameEngine mientras se
+// navega el menu y se reinicia al volver al menu principal o iniciar una partida
+// normal, para que ningun modificador se filtre a una sesion normal.
+struct ConfigDebug {
+    ModoJuego modo = MODO_HISTORIA;
+    bool vidaInfinita = false;
+    bool simultaneo = true;
+    bool habilidades[M_TOTAL] = {};
+    long long oleadaInicial = 1;
+    EncuentroDebug encuentro = ENC_NORMAL;
+    bool jefes[NUM_JEFES] = {};
+
+    void reiniciar() { *this = ConfigDebug(); }
+    int numJefesSeleccionados() const {
+        int n = 0;
+        for (int i = 0; i < NUM_JEFES; i++) if (jefes[i]) n++;
+        return n;
+    }
+    int numHabilidadesActivas() const {
+        int n = 0;
+        for (int i = 0; i < M_TOTAL; i++) if (habilidades[i]) n++;
+        return n;
+    }
 };
 
 //ENTITY SYSTEM
@@ -375,6 +505,7 @@ public:
     int esperaGolpe;
     int golpe;
     int alcanceExtra;
+    bool vidaInfinita;            // bandera real de vida infinita (no un numero grande)
     Dir mira;
     Dir dirGolpe;
 
@@ -382,7 +513,7 @@ public:
     void aplicarMejoras(const EfectosMejoras& fx);
     void leerComandos(const std::vector<Comando>& cmds);
     void actualizar();
-    bool recibirDano();
+    bool recibirDano(int dano = 1);
     Rect rect() const;
     Rect zonaGolpe() const;
     bool golpeActivo() const { return golpe > 0; }
@@ -391,6 +522,7 @@ public:
     bool inicioAtaque() const { return ataqueIniciado; }
     // Verdadero solo si el ultimo recibirDano() realmente quito vida.
     bool danoAplicado() const { return danoSufrido; }
+    void activarVidaInfinita(bool activa) { vidaInfinita = activa; }
 private:
     int quiereX, quiereY, mantenerX, mantenerY;
     bool quiereAtacar;
@@ -481,9 +613,15 @@ typedef std::function<bool(int tipo, int vida, int32_t x, int32_t y)> FnAgregar;
 class WaveCounter {
 public:
     void reiniciar() { oleada = 0; }
-    // Contador de 64 bits: la progresion es infinita sin desbordar el int del HUD.
-    void subir() { if (oleada < 0x7fffffffLL) oleada++; }
-    int actual() const { return (int)oleada; }
+    // Contador de 64 bits: la progresion es infinita y admite oleadas enormes.
+    void fijar(long long n) {
+        if (n < 0) n = 0;
+        if (n > WAVE_MAX) n = WAVE_MAX;
+        oleada = n;
+    }
+    void subir() { if (oleada < WAVE_MAX) oleada++; }
+    long long actualLL() const { return oleada; }
+    int actual() const { return oleada > 0x7fffffffLL ? 0x7fffffff : (int)oleada; }
     bool terminada(uint32_t vivos) const { return vivos == 0; }
 private:
     long long oleada = 0;
@@ -494,11 +632,11 @@ private:
 // altas no desborden ni generen cantidades absurdas.
 class DifficultyScaler {
 public:
-    int cantidad(int oleada) const;
-    int tipo(int oleada, int i) const;
-    int vida(int oleada, int tipo) const;
+    int cantidad(long long oleada) const;
+    int tipo(long long oleada, int i, bool purgatorio = false) const;
+    int vida(long long oleada, int tipo, bool purgatorio = false) const;
     // Escala de velocidad en punto fijo (256 = 1x), con tope.
-    int32_t velocidad(int oleada) const;
+    int32_t velocidad(long long oleada) const;
 };
 
 // EnemySpawner: elige un punto libre y lejos del jugador y crea el enemigo.
@@ -512,13 +650,21 @@ public:
 class WaveManager {
 public:
     void reiniciar() { contador.reiniciar(); }
+    void configurar(bool esPurgatorio) { purgatorio = esPurgatorio; }
+    // Fija la oleada ya completada (para empezar en la oleada N se fija N-1:
+    // el primer lanzar() sube a N y no se repiten oleadas anteriores).
+    void fijarOleada(long long completada) { contador.fijar(completada); }
     int oleadaActual() const { return contador.actual(); }
+    long long oleadaActualLL() const { return contador.actualLL(); }
+    bool esPurgatorio() const { return purgatorio; }
     bool terminada(uint32_t vivos) const { return contador.terminada(vivos); }
     void lanzar(const Arena& arena, int jx, int jy, const FnAgregar& agregar);
+    const DifficultyScaler& dificultadActual() const { return dificultad; }
 private:
     WaveCounter contador;
     DifficultyScaler dificultad;
     EnemySpawner spawner;
+    bool purgatorio = false;
 };
 
 // RENDER SYSTEM 
@@ -543,11 +689,19 @@ public:
     static bool visible(int parpadeo) { return parpadeo % 2 == 0; }
 };
 
+// BarraJefe: vida y nombre de un jefe activo para el HUD (puede haber varios).
+struct BarraJefe {
+    const char* nombre;
+    int vida;
+    int vidaMax;
+};
+
 // DatosHUD: datos que el HUD solo LEE para mostrar (vida, oleada, enemigos, puntos, mapa).
 struct DatosHUD {
     int vida;
     int vidaMax;
-    int oleada;
+    bool vidaInfinita;
+    long long oleada;
     int enemigos;
     int puntaje;
     const char* mapa;
@@ -555,10 +709,9 @@ struct DatosHUD {
     bool escudo;
     bool escudoListo;
     int escudoTimer;
-    bool jefe;
-    int jefeVida;
-    int jefeVidaMax;
-    const char* jefeNombre;
+    bool modoPurgatorio;
+    int nJefes;
+    BarraJefe jefes[MAX_BARRAS_JEFE];
 };
 
 // Renderer: dibuja todo primero en un buffer de caracteres (no en la pantalla) por
@@ -582,11 +735,15 @@ public:
     void textoUTF8(int x, int y, const std::string& s, int color);
     void textoUTF8Centrado(int y, const std::string& s, int color);
     static int anchoUTF8(const std::string& s);
+    // Centra la camara en la celda del jugador sin salirse del mapa.
+    void centrarCamara(int jugX, int jugY);
     // Marca una zona para que se dibuje en video inverso (opcion seleccionada).
     void resaltar(int x, int y, int ancho);
     void refrescar();
     bool terminalSuficiente() const;
 private:
+    int camX = 0, camY = 0;
+    bool enVista(int sx, int sy) const;
     ASCIISpriteMgr sprites;
     char buf[PANT_H][PANT_W];
     unsigned char col[PANT_H][PANT_W];
@@ -602,12 +759,16 @@ public:
     static void dibujar(Renderer& r, const DatosHUD& d);
     static void boot(Renderer& r, int cuadro);
     static void menu(Renderer& r, const std::vector<std::string>& titulo, int seleccion);
+    static void password(Renderer& r, const std::string& entrada, const std::string& error, int cuadro);
+    static void debugMenu(Renderer& r, const ConfigDebug& cfg, int seccion, int seleccion,
+                          bool editandoOleada, const std::string& bufferOleada,
+                          const std::string& mensaje, int cuadro);
     static void opciones(Renderer& r, int seleccion, int volumen);
     static void creditos(Renderer& r);
     static void victoria(Renderer& r, int puntaje);
     static void pausa(Renderer& r);
     static void derrota(Renderer& r, const DatosHUD& d);
-    static void tienda(Renderer& r, const TiendaMejoras& t, int rondas, int siguienteOleada);
+    static void tienda(Renderer& r, const TiendaMejoras& t, int rondas, long long siguienteOleada);
     // Cine del jefe final: lineas de dialogo centradas sobre la arena.
     static void dialogo(Renderer& r, const std::vector<std::string>& lineas, int linea);
 };
@@ -646,7 +807,7 @@ void reporteBench(const BenchCuadro& b);
 // Estados de la partida: arranque, menu, submenus, jugando, pausa, tienda, fin y
 // la cinematica del jefe final. En E_CINE no corre la logica normal: la maneja
 // GameEngine::actualizarCine().
-enum EstadoPartida { E_BOOT, E_MENU, E_OPCIONES, E_CREDITOS, E_JUGANDO, E_PAUSA, E_TIENDA, E_FIN, E_VICTORIA, E_CINE };
+enum EstadoPartida { E_BOOT, E_MENU, E_OPCIONES, E_CREDITOS, E_PASSWORD, E_DEBUG, E_JUGANDO, E_PAUSA, E_TIENDA, E_FIN, E_VICTORIA, E_CINE };
 
 extern volatile std::sig_atomic_t senalSalir;
 void instalarSenales();
@@ -663,9 +824,13 @@ public:
     void victoria() { estado = E_VICTORIA; }
     void forzarJugando() { estado = E_JUGANDO; }
     void terminarBoot() { estado = E_MENU; }
+    void abrirDebug() { estado = E_DEBUG; }
+    void volverAlMenu() { estado = E_MENU; }
+    void fijarModo(ModoJuego m) { modo = m; }
     int seleccionMenu() const { return selMenu; }
     int seleccionOpciones() const { return selOpc; }
     int volumen() const { return vol; }
+    ModoJuego modoJuego() const { return modo; }
     // La tienda congela la partida: mientras el estado sea E_TIENDA no corre logica().
     void abrirTienda() { estado = E_TIENDA; }
     void cerrarTienda() { estado = E_JUGANDO; }
@@ -677,6 +842,7 @@ private:
     int selMenu = 0;
     int selOpc = 0;
     int vol = 60;              // 0..100, se conserva durante toda la sesion
+    ModoJuego modo = MODO_HISTORIA;
 };
 
 // GameEngine: director del juego. Es el unico que conecta los modulos entre si:
@@ -690,6 +856,7 @@ public:
     BenchCuadro benchmark(int n, bool conPantalla);
 private:
     int mapa = 0;
+    ModoJuego modo = MODO_HISTORIA;
     Arena arena;
     InputHandler input;
     StateManager estados;
@@ -714,10 +881,30 @@ private:
     Entidades avisos;     // marcas de teletransporte / avisos del robot
     SerpienteJefe serpiente;
     bool jefeActivo = false;
-    int jefeActual = -1;                       // JefeId en curso (-1: ninguno)
-    bool jefesVencidos[NUM_JEFES] = {};        // registro de derrotas de la partida
-    bool jefeAbatido = false;                  // el jefe de este cuadro cayo
+    bool jefesEncuentro[NUM_JEFES] = {};       // jefes que forman el encuentro actual
+    bool jefesAbatidos[NUM_JEFES] = {};        // jefes ya vencidos en este encuentro
+    int numJefesEncuentro = 0;
+    int vidaMaxJefe[NUM_JEFES] = {};           // vida maxima de cada jefe en curso
+    bool jefesVencidos[NUM_JEFES] = {};        // registro de derrotas de la Historia
     bool corazonRoto = false;                  // el corazon del juego llego a 0
+    bool partidaGanada = false;                // el final de Historia ya se disparo
+    int ultimoJefePurg = -1;                   // evita repetir jefe en Purgatorio
+    // Modificadores temporales: solo afectan la partida que se inicia desde el
+    // password o el menu debug y se limpian al volver al menu principal.
+    bool usarDebug = false;
+    bool hpInfinitaSesion = false;
+    ConfigDebug configDebug;
+    // Pantalla de password.
+    std::string passwordEntrada;
+    std::string passwordError;
+    int passwordCuadro = 0;
+    // Menu debug: seccion activa, fila seleccionada y edicion de oleada.
+    int debugSeccion = 0;
+    int debugSel = 0;
+    bool debugEditandoOleada = false;
+    std::string debugBufferOleada;
+    std::string debugMensaje;
+    int debugCuadro = 0;
     Audio audio;
 
     // Cine del jefe final: fase 0 = llegada, fase 1 = despedida, -1 = inactivo.
@@ -743,9 +930,23 @@ private:
     void recogerCorazones();
     void pedirOleada();
     void procesarTienda(const std::vector<Comando>& cmds);
-    void iniciarJefe(int id);
+    void iniciarEncuentroJefes(const int* ids, int n);
     void terminarJefe();
-    int jefeParaOleada(int oleada) const;
+    int jefeParaOleada(long long oleada) const;
+    void elegirJefesEncuentro(long long oleada, int* ids, int& n);
+    void elegirJefesPurgatorio(long long oleada, int* ids, int& n);
+    void elegirJefesDebug(int* ids, int& n);
+    void procesarPassword(const std::vector<int>& teclas);
+    void procesarDebug(const std::vector<int>& teclas);
+    void sincronizarEstado(EstadoPartida antes);
+    void reiniciarTransitorios();
+    void iniciarPartidaPassword();
+    void iniciarPartidaDebug();
+    static int filasSeccionDebug(int seccion);
+    bool todosJefesAbatidos() const;
+    bool vidaDeJefe(int id, int& vida, int& vidaMax) const;
+    int danoEnemigo() const;
+    int pctVidaJefe() const;
     void colocarBomba();
     void actualizarBombas();
     void actualizarEscudo();
@@ -753,7 +954,6 @@ private:
     void actualizarMuros();
     void actualizarAvisos();
     void golpearJefes(uint32_t j);
-    void vidaDelJefe(int& vida, int& vidaMax, const char** nombre) const;
     void iniciarJuegoFinal();
     void iniciarCineFinal();
     void actualizarCine();
@@ -828,14 +1028,14 @@ void Arena::generarPorDefecto() {
     bloque(0, ARENA_H - 1, ARENA_W - 1, ARENA_H - 1);
     bloque(0, 0, 0, ARENA_H - 1);
     bloque(ARENA_W - 1, 0, ARENA_W - 1, ARENA_H - 1);
-    bloque(10, 4, 13, 5);
-    bloque(46, 4, 49, 5);
-    bloque(10, 14, 13, 15);
-    bloque(46, 14, 49, 15);
-    bloque(26, 6, 33, 6);
-    bloque(26, 13, 33, 13);
-    bloque(20, 8, 20, 11);
-    bloque(39, 8, 39, 11);
+    bloque(15, 6, 19, 8);
+    bloque(70, 6, 74, 8);
+    bloque(15, 21, 19, 23);
+    bloque(70, 21, 74, 23);
+    bloque(39, 9, 50, 9);
+    bloque(39, 20, 50, 20);
+    bloque(30, 12, 30, 17);
+    bloque(59, 12, 59, 17);
 }
 
 // Arena del jefe: solo el borde rectangular, sin ningun obstaculo interior.
@@ -929,11 +1129,11 @@ void KeyboardReader::cerrarNcurses() {
 
 // Agrega la tecla al final de la cola circular; si esta llena descarta la mas vieja.
 void InputBuffer::guardar(int tecla) {
-    if (cantidad == 8) {
-        inicio = (inicio + 1) % 8;
+    if (cantidad == MAX_BUFFER_TECLAS) {
+        inicio = (inicio + 1) % MAX_BUFFER_TECLAS;
         cantidad--;
     }
-    datos[(inicio + cantidad) % 8] = tecla;
+    datos[(inicio + cantidad) % MAX_BUFFER_TECLAS] = tecla;
     cantidad++;
 }
 // Saca la tecla mas antigua devuelve NINGUNA si la cola esta vacia.
@@ -969,15 +1169,25 @@ void InputHandler::cerrar() { teclado.cerrarNcurses(); }
 // Lee todas las teclas pendientes del cuadro las pasa por la cola y devuelve los
 // comandos resultantes al Game Engine
 std::vector<Comando> InputHandler::leerComandos() {
+    std::vector<int> teclas = leerTeclas();
+    std::vector<Comando> cmds;
+    for (size_t i = 0; i < teclas.size(); i++) {
+        Comando c;
+        if (mapa.traducir(teclas[i], c)) cmds.push_back(c);
+    }
+    return cmds;
+}
+
+// Lee todas las teclas pendientes del cuadro sin traducirlas: las pantallas de
+// password y debug necesitan distinguir mayusculas, digitos y retroceso.
+std::vector<int> InputHandler::leerTeclas() {
     int t;
     while ((t = teclado.leerTecla()) != NINGUNA)
         cola.guardar(t);
-    std::vector<Comando> cmds;
-    while ((t = cola.siguiente()) != NINGUNA) {
-        Comando c;
-        if (mapa.traducir(t, c)) cmds.push_back(c);
-    }
-    return cmds;
+    std::vector<int> teclas;
+    while ((t = cola.siguiente()) != NINGUNA)
+        teclas.push_back(t);
+    return teclas;
 }
 
 // Entity System 
@@ -1044,6 +1254,7 @@ void Jugador::reiniciar(int cx, int cy) {
     inmuneCuadros = INMUNE_JUGADOR;
     esperaGolpe = GOLPE_ESPERA;
     alcanceExtra = 0;
+    vidaInfinita = false;
     inmune = espera = golpe = 0;
     mira = ABAJO;
     dirGolpe = ABAJO;
@@ -1122,11 +1333,12 @@ void Jugador::actualizar() {
     quiereAtacar = false;
 }
 
-// Resta 1 de vida y activa la invulnerabilidad (si no la tenia) devuelves true si la vida llego a 0
-bool Jugador::recibirDano() {
+// Resta 'dano' de vida y activa la invulnerabilidad (si no la tenia); devuelve true si la vida llego a 0
+bool Jugador::recibirDano(int dano) {
     danoSufrido = false;
+    if (vidaInfinita) return false;      // la vida infinita no es un numero: no se resta nada
     if (inmune > 0) return false;
-    vida--;
+    vida -= dano;
     inmune = inmuneCuadros;
     danoSufrido = true;
     return vida <= 0;
@@ -1167,7 +1379,7 @@ bool Enemigos::agregar(Entidades& e, int tipo, int vida, int32_t x, int32_t y) {
 // 'disparar' es la funcion que entrega el Game Engine para crear proyectiles.
 // 'nivel' solo escala la velocidad de desplazamiento (con tope en DifficultyScaler).
 void Enemigos::actualizar(Entidades& e, const int32_t* jug, const FnDisparo& disparar, int nivel) {
-    int32_t esc = 256 + std::min(nivel, 60) * 4;   // 1x .. 1.94x
+    int32_t esc = 256 + std::min(nivel, 110) * 4;   // Historia 1x..1.94x, Purgatorio hasta 2.7x
     auto vel = [esc](int32_t base) { return (int32_t)((int64_t)base * esc / 256); };
     for (uint32_t i = 0; i < e.n; i++) {
         int32_t* p = &e.pos[2 * i];
@@ -1799,8 +2011,9 @@ void TiendaMejoras::aplicarMejora(int tipo, EfectosMejoras& fx) {
 // Wave Manager 
 // En la oleada n salen 2n-1 enemigos (1, 3, 5...), con tope de 60. El calculo se
 // hace en 64 bits y se acota: la progresion es infinita, el arreglo de entidades no.
-int DifficultyScaler::cantidad(int oleada) const {
+int DifficultyScaler::cantidad(long long oleada) const {
     if (oleada < 1) oleada = 1;
+    if (oleada > WAVE_MAX) oleada = WAVE_MAX;
     int64_t n = 2LL * oleada - 1;
     if (n > 60) n = 60;
     return (int)n;
@@ -1810,7 +2023,15 @@ int DifficultyScaler::cantidad(int oleada) const {
 // Arquero y Mago. Desde la 3: uno de cada tres es de distancia. Cada 5 oleadas
 // alterna el tipo de distancia y, desde la 9, los enemigos de linea no son todos
 // Soldados: aparecen Magos sueltos para variar la composicion.
-int DifficultyScaler::tipo(int oleada, int i) const {
+int DifficultyScaler::tipo(long long oleada, int i, bool purgatorio) const {
+    if (purgatorio) {
+        // Purgatorio: la variedad sube antes y mezcla mas los tipos de distancia.
+        if (oleada >= 2 && i % 3 == 2)
+            return (((oleada + i / 3) % 2) == 0) ? ARQUERO : MAGO;
+        if (oleada >= 4 && i % 5 == 1) return MAGO;
+        if (oleada >= 6 && i % 7 == 3) return ARQUERO;
+        return SOLDADO;
+    }
     if (oleada == 2) return i == 1 ? ARQUERO : (i == 2 ? MAGO : SOLDADO);   // 2da oleada: Soldado + Arquero + Mago
     if (oleada < 3 || i % 3 != 2) {
         // Oleadas altas: de vez en cuando la linea trae un Mago en lugar de Soldado.
@@ -1824,17 +2045,20 @@ int DifficultyScaler::tipo(int oleada, int i) const {
 // Vida base 2 (Mago 3), mas 1 cada 5 oleadas. Se acota a VIDA_ENEMIGO_MAX para
 // que un numero de oleada enorme no desborde ni haga la partida irresoluble.
 static const int VIDA_ENEMIGO_MAX = 400;
-int DifficultyScaler::vida(int oleada, int tipo) const {
+static const int VIDA_ENEMIGO_MAX_PURG = 600;
+int DifficultyScaler::vida(long long oleada, int tipo, bool purgatorio) const {
     if (oleada < 1) oleada = 1;
+    if (oleada > WAVE_MAX) oleada = WAVE_MAX;
     int64_t base = (tipo == MAGO) ? 3 : 2;
-    int64_t v = base + (oleada - 1) / 5;
-    if (v > VIDA_ENEMIGO_MAX) v = VIDA_ENEMIGO_MAX;
+    int64_t v = purgatorio ? base + ((oleada - 1) / 3) : base + ((oleada - 1) / 5);
+    int tope = purgatorio ? VIDA_ENEMIGO_MAX_PURG : VIDA_ENEMIGO_MAX;
+    if (v > tope) v = tope;
     return (int)v;
 }
 
 // Escala de velocidad: +4/256 por oleada hasta 1.75x. Asi la dificultad sube
 // gradualmente en varios parametros a la vez (cantidad, vida, composicion, ritmo).
-int32_t DifficultyScaler::velocidad(int oleada) const {
+int32_t DifficultyScaler::velocidad(long long oleada) const {
     if (oleada < 1) oleada = 1;
     int64_t extra = std::min<int64_t>(oleada, 60) * 4;
     return (int32_t)(256 + extra);
@@ -1870,13 +2094,13 @@ bool EnemySpawner::crear(int tipo, int vida, int cx, int cy, const FnAgregar& ag
 // Sube el numero de oleada y crea todos sus enemigos.
 void WaveManager::lanzar(const Arena& arena, int jx, int jy, const FnAgregar& agregar) {
     contador.subir();
-    int o = contador.actual();
+    long long o = contador.actualLL();
     int n = dificultad.cantidad(o);
     for (int i = 0; i < n; i++) {
-        int t = dificultad.tipo(o, i);
+        int t = dificultad.tipo(o, i, purgatorio);
         int cx = 1, cy = 1;
         spawner.elegirPunto(arena, jx, jy, cx, cy);
-        spawner.crear(t, dificultad.vida(o, t), cx, cy, agregar);
+        spawner.crear(t, dificultad.vida(o, t, purgatorio), cx, cy, agregar);
     }
 }
 
@@ -1927,14 +2151,32 @@ void Renderer::limpiar() {
             u8[y][x].clear();
 }
 
+// Mantiene la camara dentro del mapa y centrada en el jugador cuando se puede.
+void Renderer::centrarCamara(int jugX, int jugY) {
+    camX = jugX - VISTA_W / 2;
+    camY = jugY - VISTA_H / 2;
+    if (camX < 0) camX = 0;
+    if (camX > ARENA_W - VISTA_W) camX = ARENA_W - VISTA_W;
+    if (camY < 0) camY = 0;
+    if (camY > ARENA_H - VISTA_H) camY = ARENA_H - VISTA_H;
+}
+
+// True si la celda de pantalla cae dentro del rectangulo visible de la arena.
+bool Renderer::enVista(int sx, int sy) const {
+    return sx >= ARENA_X && sx < ARENA_X + VISTA_W &&
+           sy >= ARENA_Y && sy < ARENA_Y + VISTA_H;
+}
+
 // Capa 1: paredes de la arena. Con 'rojo' > 0 las paredes se funden de azul a
 // rojo de forma gradual (cada celda cruza su umbral en un momento distinto, pero
-// el resultado es determinista: no parpadea).
+// el resultado es determinista: no parpadea). Solo se dibuja la parte visible.
 void Renderer::pintarArena(const Arena& arena, int rojo) {
-    for (int y = 0; y < ARENA_H; y++) {
-        for (int x = 0; x < ARENA_W; x++) {
+    for (int fy = 0; fy < VISTA_H; fy++) {
+        int y = camY + fy;
+        for (int fx = 0; fx < VISTA_W; fx++) {
+            int x = camX + fx;
             if (arena.esPared(x, y)) {
-                int bx = ARENA_X + x, by = ARENA_Y + y;
+                int bx = ARENA_X + fx, by = ARENA_Y + fy;
                 buf[by][bx] = '#';
                 int umbral = (x * 37 + y * 53) % 100;
                 col[by][bx] = (rojo > umbral) ? C_ROJO : C_AZUL;
@@ -1944,30 +2186,44 @@ void Renderer::pintarArena(const Arena& arena, int rojo) {
 }
 
 // Copia un sprite al buffer con la rutina copiar_sprite() y le pone su color.
+// El sprite se recorta contra la vista de la camara para no pintar sobre el HUD.
 void Renderer::pintarSprite(const Sprite& s, int cx, int cy, int color) {
+    int sx = ARENA_X + cx - camX;
+    int sy = ARENA_Y + cy - camY;
+    int x0 = std::max(0, ARENA_X - sx);
+    int y0 = std::max(0, ARENA_Y - sy);
+    int x1 = std::min(s.ancho, ARENA_X + VISTA_W - sx);
+    int y1 = std::min(s.alto, ARENA_Y + VISTA_H - sy);
+    if (x1 <= x0 || y1 <= y0) return;
+
+    int cw = x1 - x0, ch = y1 - y0;
+    char tmp[64];
+    for (int f = 0; f < ch; f++)
+        for (int c = 0; c < cw; c++)
+            tmp[f * cw + c] = s.datos[(f + y0) * s.ancho + (c + x0)];
+
     DatosSprite d;
     d.buffer = &buf[0][0];
     d.bufAncho = PANT_W;
     d.bufAlto = PANT_H;
-    d.sprite = s.datos;
-    d.spAncho = s.ancho;
-    d.spAlto = s.alto;
-    d.x = ARENA_X + cx;
-    d.y = ARENA_Y + cy;
+    d.sprite = tmp;
+    d.spAncho = cw;
+    d.spAlto = ch;
+    d.x = sx + x0;
+    d.y = sy + y0;
     copiar_sprite(&d);
-    for (int f = 0; f < s.alto; f++) {
-        for (int c = 0; c < s.ancho; c++) {
-            int bx = d.x + c, by = d.y + f;
-            if (bx < 0 || by < 0 || bx >= PANT_W || by >= PANT_H) continue;
-            if (s.datos[f * s.ancho + c] != ' ') col[by][bx] = (unsigned char)color;
+    for (int f = 0; f < ch; f++) {
+        for (int c = 0; c < cw; c++) {
+            if (tmp[f * cw + c] == ' ') continue;
+            col[d.y + f][d.x + c] = (unsigned char)color;
         }
     }
 }
 
 // Escribe un caracter directo en una celda de la arena (muros, serpiente, avisos).
 void Renderer::pintarCaracter(int cx, int cy, char ch, int color) {
-    int bx = ARENA_X + cx, by = ARENA_Y + cy;
-    if (bx < 0 || by < 0 || bx >= PANT_W || by >= PANT_H) return;
+    int bx = ARENA_X + cx - camX, by = ARENA_Y + cy - camY;
+    if (!enVista(bx, by)) return;
     buf[by][bx] = ch;
     col[by][bx] = (unsigned char)color;
     inv[by][bx] = false;
@@ -2031,8 +2287,8 @@ void Renderer::pintarBombas(const Entidades& bombas) {
         int cx = aCelda(bombas.pos[2 * i]), cy = aCelda(bombas.pos[2 * i + 1]);
         if (bombas.estado[i] == 0) {
             if (bombas.espera[i] > 15 && (bombas.espera[i] / 6) % 2 == 1) continue;
-            int bx = ARENA_X + cx, by = ARENA_Y + cy;
-            if (bx < 0 || by < 0 || bx >= PANT_W || by >= PANT_H) continue;
+            int bx = ARENA_X + cx - camX, by = ARENA_Y + cy - camY;
+            if (!enVista(bx, by)) continue;
             buf[by][bx] = bombas.espera[i] <= 15 ? 'O' : 'o';
             col[by][bx] = bombas.espera[i] <= 15 ? C_ROJO : C_AMARILLO;
             inv[by][bx] = false;
@@ -2041,8 +2297,8 @@ void Renderer::pintarBombas(const Entidades& bombas) {
         else {
             for (int dy = -BOMBA_RADIO; dy <= BOMBA_RADIO; dy++) {
                 for (int dx = -BOMBA_RADIO; dx <= BOMBA_RADIO; dx++) {
-                    int bx = ARENA_X + cx + dx, by = ARENA_Y + cy + dy;
-                    if (bx < 0 || by < 0 || bx >= PANT_W || by >= PANT_H) continue;
+                    int bx = ARENA_X + cx + dx - camX, by = ARENA_Y + cy + dy - camY;
+                    if (!enVista(bx, by)) continue;
                     buf[by][bx] = ((dx + dy) & 1) ? 'x' : 'X';
                     col[by][bx] = C_ROJO;
                     inv[by][bx] = false;
@@ -2160,37 +2416,56 @@ void Renderer::refrescar() {
 void HUDManager::dialogo(Renderer& r, const std::vector<std::string>& lineas, int linea) {
     if (linea < 0 || linea >= (int)lineas.size()) return;
     int y = 10;
-    r.limpiarZona(ARENA_X, y, ARENA_W, 3);
+    r.limpiarZona(ARENA_X, y, VISTA_W, 3);
     r.textoCentrado(y, lineas[linea], C_BLANCO);
 }
 
 // Capa 3 (HUD): vida con corazones, oleada, enemigos que quedan, puntos, mapa y controles.
 void HUDManager::dibujar(Renderer& r, const DatosHUD& d) {
-    // Barra de vida de ancho fijo: cada golpe apaga un '#' y el ']' no se mueve.
-    std::string v = "VIDA [";
-    for (int i = 0; i < d.vidaMax; i++) v += (i < d.vida ? '#' : ' ');
-    v += ']';
-    r.texto(1, 0, v, C_ROJO);
+    // Fila 0: barra de vida de ancho fijo y contadores de la partida.
+    if (d.vidaInfinita) {
+        r.texto(1, 0, "VIDA [ INFINITO ]", C_ROJO);
+    }
+    else {
+        std::string v = "VIDA [";
+        for (int i = 0; i < d.vidaMax; i++) v += (i < d.vida ? '#' : ' ');
+        v += ']';
+        r.texto(1, 0, v, C_ROJO);
+    }
     std::string o = "OLEADA " + std::to_string(d.oleada) + "   ENEMIGOS " + std::to_string(d.enemigos) +
         "   PUNTOS " + std::to_string(d.puntaje);
     r.texto(PANT_W - (int)o.size() - 1, 0, o, C_AMARILLO);
+    // Fila 1: mapa a la izquierda, modo en el centro y escudo a la derecha.
     r.texto(1, 1, std::string("Mapa: ") + d.mapa, C_CIAN);
-    if (d.jefe) {
-        const int SEG = 20;
-        int llenos = d.jefeVidaMax > 0 ? (d.jefeVida * SEG + d.jefeVidaMax - 1) / d.jefeVidaMax : 0;
-        if (llenos < 0) llenos = 0;
-        std::string b = "JEFE [";
-        for (int i = 0; i < SEG; i++) b += (i < llenos) ? '#' : '.';
-        b += "]";
-        if (d.jefeNombre) b += std::string(" ") + d.jefeNombre;
-        r.textoCentrado(1, b, C_MAGENTA);
-    }
+    if (d.modoPurgatorio) r.textoCentrado(1, "PURGATORIO", C_MAGENTA);
+    else r.textoCentrado(1, "HISTORIA", C_VERDE);
     if (d.escudo) {
         std::string s = d.escudoListo ? "ESCUDO LISTO"
             : "ESCUDO " + std::to_string((d.escudoTimer + 29) / 30) + "s";
         r.texto(PANT_W - (int)s.size() - 1, 1, s, d.escudoListo ? C_CIAN : C_BLANCO);
     }
-    if (d.esperando) r.textoCentrado(1, "Preparate... oleada " + std::to_string(d.oleada + 1), C_CIAN);
+    // Fila 2: barras de todos los jefes activos (hasta 3) o el aviso de oleada.
+    if (d.nJefes > 0) {
+        int seg = (d.nJefes == 1) ? 20 : (d.nJefes == 2 ? 10 : 6);
+        std::string b;
+        for (int i = 0; i < d.nJefes; i++) {
+            if (i > 0) b += ' ';
+            int llenos = d.jefes[i].vidaMax > 0
+                ? (d.jefes[i].vida * seg + d.jefes[i].vidaMax - 1) / d.jefes[i].vidaMax : 0;
+            if (llenos < 0) llenos = 0;
+            if (llenos > seg) llenos = seg;
+            if (d.jefes[i].nombre) b += std::string(d.jefes[i].nombre) + " ";
+            b += "[";
+            for (int k = 0; k < seg; k++) b += (k < llenos) ? '#' : '.';
+            b += "]";
+        }
+        int x = (PANT_W - (int)b.size()) / 2;
+        if (x < 0) x = 0;
+        r.texto(x, 2, b, C_MAGENTA);
+    }
+    else if (d.esperando) {
+        r.textoCentrado(2, "Preparate... oleada " + std::to_string(d.oleada + 1), C_CIAN);
+    }
     r.textoCentrado(PANT_H - 1, "Mover: WASD/flechas   Atacar: ESPACIO   Pausa: P   Salir: Q", C_BLANCO);
 }
 
@@ -2245,7 +2520,7 @@ void HUDManager::boot(Renderer& r, int cuadro) {
 }
 
 // Menu principal: titulo leido desde el archivo de texto (dibujado tal cual y
-// centrado) y cuatro opciones navegables con flechas. La seleccion va en inverso.
+// centrado) y seis opciones navegables con flechas. La seleccion va en inverso.
 void HUDManager::menu(Renderer& r, const std::vector<std::string>& titulo, int seleccion) {
     if (titulo.empty()) {
         r.textoCentrado(3, "No se pudo cargar ASSETS/TITLE.txt", C_ROJO);
@@ -2257,14 +2532,205 @@ void HUDManager::menu(Renderer& r, const std::vector<std::string>& titulo, int s
             r.textoUTF8Centrado(i, titulo[i], C_BLANCO);
     }
 
-    static const char* opciones[4] = { "Empezar juego", "Opciones", "Creditos", "Salir" };
-    for (int i = 0; i < 4; i++) {
+    static const char* opciones[6] = {
+        "MODO HISTORIA", "MODO PURGATORIO", "Opciones", "Creditos", "PASSWORD", "Salir"
+    };
+    static const char* ayudas[6] = {
+        "Campana: vence a los 6 jefes y completa la historia",
+        "Supervivencia sin fin: oleadas y jefes cada vez mas duros",
+        "Ajustar el volumen del juego",
+        "Conoce al equipo detras de June",
+        "Codigo secreto: desbloquea modos ocultos",
+        ""
+    };
+    static const int colores[6] = { C_VERDE, C_MAGENTA, C_BLANCO, C_BLANCO, C_AMARILLO, C_BLANCO };
+    for (int i = 0; i < 6; i++) {
         std::string linea = "  " + std::string(opciones[i]) + "  ";
         int x = (PANT_W - (int)linea.size()) / 2;
-        r.texto(x, 13 + i, linea, C_BLANCO);
-        if (i == seleccion) r.resaltar(x, 13 + i, (int)linea.size());
+        r.texto(x, 12 + i, linea, colores[i]);
+        if (i == seleccion) r.resaltar(x, 12 + i, (int)linea.size());
     }
+    if (seleccion >= 0 && seleccion < 6 && ayudas[seleccion][0])
+        r.textoCentrado(19, ayudas[seleccion], C_CIAN);
     r.textoCentrado(22, "Flechas: mover   ENTER: elegir   Q: salir", C_CIAN);
+}
+
+// Pantalla retro de password: marco de doble linea, terminal oscura, campo de
+// entrada visible y cursor parpadeante. Acentos en ASCII para conservar el estilo.
+void HUDManager::password(Renderer& r, const std::string& entrada, const std::string& error, int cuadro) {
+    const int W = 60, H = 13;
+    int x = (PANT_W - W) / 2, y = 4;
+    r.limpiarZona(x, y, W, H);
+    std::string borde = "+" + std::string(W - 2, '=') + "+";
+    r.texto(x, y, borde, C_AZUL);
+    r.texto(x, y + H - 1, borde, C_AZUL);
+    for (int f = 1; f < H - 1; f++) {
+        r.texto(x, y + f, "||", C_AZUL);
+        r.texto(x + W - 2, y + f, "||", C_AZUL);
+    }
+    r.textoCentrado(1, "THE LEGEND OF JUNE", C_CIAN);
+    r.textoCentrado(2, "ACCESS CODE TERMINAL", C_MAGENTA);
+    r.textoCentrado(y + 2, "[ PASSWORD ]", C_AMARILLO);
+    r.textoCentrado(y + 3, "Introduce el codigo secreto y pulsa ENTER", C_BLANCO);
+
+    std::string contenido = entrada;
+    if ((cuadro / 15) % 2 == 0) contenido += "_";
+    std::string campo = "[ " + contenido;
+    for (int i = (int)contenido.size(); i < MAX_PASSWORD; i++) campo += ' ';
+    campo += " ]";
+    int cx = (PANT_W - (int)campo.size()) / 2;
+    int cy = y + 5;
+    r.texto(cx, cy, campo, C_VERDE);
+    r.resaltar(cx, cy, (int)campo.size());
+    r.textoCentrado(cy + 1, "CARACTERES: " + std::to_string(entrada.size()) + "/" + std::to_string(MAX_PASSWORD), C_CIAN);
+
+    if (!error.empty())
+        r.textoCentrado(y + 8, "!! " + error + " !!", C_ROJO);
+    else
+        r.textoCentrado(y + 8, "MAYUSCULAS Y MINUSCULAS CUENTAN", C_AZUL);
+    r.textoCentrado(y + 10, "A-Z a-z 0-9   BACKSPACE: borrar", C_BLANCO);
+    r.textoCentrado(y + 11, "ENTER: confirmar   ESC: volver al menu", C_CIAN);
+    r.textoCentrado(21, "JUNE.EXE // SECRET ACCESS MODE", C_AZUL);
+}
+
+// Texto corto del encuentro de jefes elegido en el menu debug.
+static std::string resumenEncuentroDebug(const ConfigDebug& cfg) {
+    switch (cfg.encuentro) {
+    case ENC_SELECCION: {
+        std::string s;
+        for (int i = 0; i < NUM_JEFES; i++) {
+            if (!cfg.jefes[i]) continue;
+            if (!s.empty()) s += " + ";
+            s += nombreJefe(i);
+        }
+        if (s.empty()) return "Seleccion (ningun jefe marcado)";
+        if (!cfg.simultaneo && cfg.numJefesSeleccionados() > 1) s += " (solo el primero)";
+        return "Seleccion: " + s;
+    }
+    case ENC_ALEATORIO:
+        return "Aleatorio: 1 jefe al azar";
+    case ENC_ALEATORIO_MULTI:
+        return cfg.simultaneo ? "Aleatorio multi-jefe: 2 o 3 a la vez"
+                              : "Aleatorio multi-jefe (simultaneo OFF: 1 jefe)";
+    default:
+        return "Normal (progresion del modo)";
+    }
+}
+
+// Menu debug de MothLogic: cuatro secciones (habilidades, jefes, oleada y
+// sesion). Lee el catalogo de mejoras y el registro de jefes existentes.
+void HUDManager::debugMenu(Renderer& r, const ConfigDebug& cfg, int seccion, int seleccion,
+                           bool editandoOleada, const std::string& bufferOleada,
+                           const std::string& mensaje, int cuadro) {
+    r.textoCentrado(0, "MOTHLOGIC // DEBUG CONSOLE", C_MAGENTA);
+    static const char* tabs[4] = { "1 HABILIDADES", "2 JEFES", "3 OLEADA", "4 SESION" };
+    int tx = 5;
+    for (int i = 0; i < 4; i++) {
+        std::string t = "[ " + std::string(tabs[i]) + " ]";
+        r.texto(tx, 1, t, i == seccion ? C_AMARILLO : C_AZUL);
+        if (i == seccion) r.resaltar(tx, 1, (int)t.size());
+        tx += (int)t.size() + 2;
+    }
+    r.texto(1, 2, std::string(PANT_W - 2, '='), C_AZUL);
+
+    if (seccion == 0) {
+        r.texto(2, 3, "HABILIDADES DE TIENDA  ENTER/ESPACIO: activar o desactivar", C_CIAN);
+        for (int i = 0; i < M_TOTAL; i++) {
+            const MejoraDef& m = definicionMejora(i);
+            int y = 5 + i;
+            std::string estado = cfg.habilidades[i] ? "[ON ]" : "[OFF]";
+            int color = cfg.habilidades[i] ? C_VERDE : C_BLANCO;
+            r.texto(3, y, estado + " " + m.nombre, color);
+            r.texto(29, y, m.descripcion, color);
+            if (i == seleccion) r.resaltar(2, y, PANT_W - 4);
+        }
+        r.texto(3, 5 + M_TOTAL + 1, "Se aplican al iniciar la partida, sin pasar por la tienda.", C_CIAN);
+        r.texto(3, 5 + M_TOTAL + 2, "Activas: " + std::to_string(cfg.numHabilidadesActivas()) + "/" + std::to_string(M_TOTAL), C_AMARILLO);
+    }
+    else if (seccion == 1) {
+        r.texto(2, 3, "ENCUENTRO DE JEFES  ENTER: elegir modo o marcar jefes", C_CIAN);
+        auto radio = [](bool on) { return std::string(on ? "(*) " : "( ) "); };
+        std::string l0 = radio(cfg.encuentro == ENC_NORMAL) + "Progresion normal (sin jefes forzados)";
+        std::string l1 = radio(cfg.encuentro == ENC_ALEATORIO) + "ALEATORIO: 1 jefe al azar";
+        std::string l2 = radio(cfg.encuentro == ENC_ALEATORIO_MULTI) + "ALEATORIO MULTI-JEFE: encuentro al azar";
+        r.texto(3, 5, l0, C_BLANCO);
+        r.texto(3, 6, l1, C_BLANCO);
+        r.texto(3, 7, l2, C_BLANCO);
+        if (seleccion == 0) r.resaltar(2, 5, PANT_W - 4);
+        if (seleccion == 1) r.resaltar(2, 6, PANT_W - 4);
+        if (seleccion == 2) r.resaltar(2, 7, PANT_W - 4);
+        for (int i = 0; i < NUM_JEFES; i++) {
+            int y = 9 + i;
+            std::string l = std::string(cfg.jefes[i] ? "[x] " : "[ ] ") + nombreJefe(i) + " - " + descripcionJefe(i);
+            r.texto(3, y, l, cfg.jefes[i] ? C_VERDE : C_BLANCO);
+            if (seleccion == 3 + i) r.resaltar(2, y, PANT_W - 4);
+        }
+        int sy = 9 + NUM_JEFES + 1;
+        std::string sim = std::string("JEFES SIMULTANEOS: ") + (cfg.simultaneo ? "ON" : "OFF") +
+            "   (max " + std::to_string(MAX_JEFES_SIMULTANEOS) + " a la vez)";
+        r.texto(3, sy, sim, cfg.simultaneo ? C_VERDE : C_BLANCO);
+        if (seleccion == 3 + NUM_JEFES) r.resaltar(2, sy, PANT_W - 4);
+        r.texto(3, sy + 2, "EL JUEGO pelea solo: usa su cine y su final propios.", C_AZUL);
+        r.texto(3, sy + 3, "Con simultaneos OFF se usa solo el primer jefe marcado.", C_AZUL);
+    }
+    else if (seccion == 2) {
+        r.texto(2, 3, "OLEADA INICIAL  cualquier entero positivo (1 .. 1000000000000)", C_CIAN);
+        std::string campo;
+        if (editandoOleada) campo = bufferOleada + (((cuadro / 12) % 2 == 0) ? "_" : " ");
+        else campo = std::to_string(cfg.oleadaInicial);
+        std::string l0 = "OLEADA INICIAL: [ " + campo + " ]";
+        if (!editandoOleada) l0 += "   ENTER: escribir numero";
+        r.texto(3, 5, l0, editandoOleada ? C_VERDE : C_AMARILLO);
+        if (seleccion == 0) r.resaltar(2, 5, PANT_W - 4);
+        static const long long pasos[6] = { -1000, -100, -1, 1, 100, 1000 };
+        for (int i = 0; i < 6; i++) {
+            long long v = pasos[i] < 0 ? -pasos[i] : pasos[i];
+            std::string l = std::string(pasos[i] < 0 ? "[-] Restar " : "[+] Sumar ") + std::to_string(v);
+            r.texto(5, 7 + i, l, C_BLANCO);
+            if (seleccion == 1 + i) r.resaltar(2, 7 + i, PANT_W - 4);
+        }
+        if (editandoOleada) {
+            r.texto(3, 15, "Escribe digitos, BACKSPACE borra, ENTER confirma, ESC cancela.", C_VERDE);
+        }
+        else {
+            r.texto(3, 15, "Usa ENTER en los controles o IZQ/DER para ajustar de 1 en 1.", C_CIAN);
+            r.texto(3, 16, "La oleada fija la dificultad, los enemigos y los jefes de Purgatorio.", C_AZUL);
+        }
+    }
+    else {
+        r.texto(2, 3, "CONFIGURACION DE SESION", C_CIAN);
+        static const char* onoff[2] = { "OFF", "ON" };
+        std::string l0 = std::string("MODO DE JUEGO: ") + (cfg.modo == MODO_PURGATORIO ? "PURGATORIO" : "HISTORIA");
+        std::string l1 = std::string("VIDA INFINITA: ") + onoff[cfg.vidaInfinita ? 1 : 0];
+        std::string l2 = std::string("JEFES SIMULTANEOS: ") + onoff[cfg.simultaneo ? 1 : 0];
+        std::string l3 = "OLEADA INICIAL: " + std::to_string(cfg.oleadaInicial) + "   (ENTER: ir a Oleada)";
+        std::string l4 = "ENCUENTRO: " + resumenEncuentroDebug(cfg);
+        std::string l5 = ">>> INICIAR PARTIDA <<<";
+        std::string l6 = "RESTABLECER CONFIGURACION";
+        std::string l7 = "VOLVER AL MENU PRINCIPAL";
+        r.texto(4, 5, l0, C_BLANCO);
+        r.texto(4, 6, l1, cfg.vidaInfinita ? C_VERDE : C_BLANCO);
+        r.texto(4, 7, l2, cfg.simultaneo ? C_VERDE : C_BLANCO);
+        r.texto(4, 8, l3, C_BLANCO);
+        r.texto(4, 9, l4, C_BLANCO);
+        r.texto(24, 11, l5, C_VERDE);
+        r.resaltar(24, 11, (int)l5.size());
+        if (seleccion == 5) r.resaltar(22, 11, 36);
+        r.texto(32, 14, l6, C_AMARILLO);
+        r.texto(32, 16, l7, C_ROJO);
+        if (seleccion == 0) r.resaltar(3, 5, 74);
+        if (seleccion == 1) r.resaltar(3, 6, 74);
+        if (seleccion == 2) r.resaltar(3, 7, 74);
+        if (seleccion == 3) r.resaltar(3, 8, 74);
+        if (seleccion == 4) r.resaltar(3, 9, 74);
+        if (seleccion == 6) r.resaltar(31, 14, (int)l6.size() + 2);
+        if (seleccion == 7) r.resaltar(31, 16, (int)l7.size() + 2);
+        r.texto(4, 18, "HABILIDADES ACTIVAS: " + std::to_string(cfg.numHabilidadesActivas()) + "/" + std::to_string(M_TOTAL), C_CIAN);
+        r.texto(4, 19, "ENTER o A/D: cambiar valor.   La partida arranca con esta configuracion.", C_AZUL);
+    }
+    r.texto(2, 21, "FLECHAS/WASD: mover   IZQ/DER o A/D: ajustar   ENTER/ESPACIO: activar", C_CIAN);
+    if (!mensaje.empty()) r.textoCentrado(22, mensaje, C_VERDE);
+    else r.textoCentrado(22, "TAB o 1-4: cambiar seccion   ESC: volver al menu", C_CIAN);
 }
 
 // Submenu de opciones: solo control de volumen, con barra de nivel y seleccion
@@ -2305,7 +2771,7 @@ void HUDManager::creditos(Renderer& r) {
 
 // Pantalla de victoria tras derrotar al jefe final.
 void HUDManager::victoria(Renderer& r, int puntaje) {
-    r.textoCentrado(7, "  JEFE DERROTADO  ", C_AMARILLO);
+    r.textoCentrado(7, "  MODO HISTORIA COMPLETADO  ", C_AMARILLO);
     r.textoCentrado(9, "VICTORIA", C_VERDE);
     r.textoCentrado(11, "La leyenda de June se ha completado", C_BLANCO);
     r.textoCentrado(13, "Puntaje final: " + std::to_string(puntaje), C_CIAN);
@@ -2329,7 +2795,7 @@ void HUDManager::derrota(Renderer& r, const DatosHUD& d) {
 
 // Tienda de mejoras: panel ASCII sobre la arena con las 3 ofertas de la visita.
 // Mismo estilo que el HUD (marco de '+', '-' y '|', titulo amarillo, datos cian).
-void HUDManager::tienda(Renderer& r, const TiendaMejoras& t, int rondas, int siguienteOleada) {
+void HUDManager::tienda(Renderer& r, const TiendaMejoras& t, int rondas, long long siguienteOleada) {
     const int TW = 56, TH = 15;
     int x = (PANT_W - TW) / 2, y = 4;
     r.limpiarZona(x, y, TW, TH);
@@ -2465,8 +2931,8 @@ static double medirSprites(int n, int reps) {
     long long t0 = ahoraNs();
     for (int r = 0; r < reps; r++) {
         for (int i = 0; i < 2 * n + 1; i++) {
-            d.x = 10 + (i * 7) % 60;
-            d.y = 2 + (i * 3) % 20;
+            d.x = ARENA_X + (i * 7) % VISTA_W;
+            d.y = ARENA_Y + (i * 3) % VISTA_H;
             copiar_sprite(&d);
         }
     }
@@ -2533,17 +2999,28 @@ void StateManager::procesar(const Comando& c, bool& iniciarPartida, bool& salir,
         case E_BOOT:
             break;
         case E_MENU:
-            if (c.accion == MOVER && c.dir == ARRIBA) { selMenu = (selMenu + 3) % 4; navegar = true; }
-            else if (c.accion == MOVER && c.dir == ABAJO) { selMenu = (selMenu + 1) % 4; navegar = true; }
+            if (c.accion == MOVER && c.dir == ARRIBA) { selMenu = (selMenu + 5) % 6; navegar = true; }
+            else if (c.accion == MOVER && c.dir == ABAJO) { selMenu = (selMenu + 1) % 6; navegar = true; }
             else if (c.accion == ENTER) {
                 if (selMenu == 0) {
+                    modo = MODO_HISTORIA;
                     estado = E_JUGANDO;
                     iniciarPartida = true;
                 }
-                else if (selMenu == 1) { selOpc = 0; estado = E_OPCIONES; }
-                else if (selMenu == 2) estado = E_CREDITOS;
+                else if (selMenu == 1) {
+                    modo = MODO_PURGATORIO;
+                    estado = E_JUGANDO;
+                    iniciarPartida = true;
+                }
+                else if (selMenu == 2) { selOpc = 0; estado = E_OPCIONES; }
+                else if (selMenu == 3) estado = E_CREDITOS;
+                else if (selMenu == 4) estado = E_PASSWORD;
                 else salir = true;
             }
+            break;
+        case E_PASSWORD:
+        case E_DEBUG:
+            // Los maneja GameEngine con teclas crudas (texto y navegacion propia).
             break;
         case E_OPCIONES:
             if (c.accion == MOVER && c.dir == ARRIBA) { selOpc = 0; navegar = true; }
@@ -2641,10 +3118,13 @@ void GameEngine::siguienteMapa() {
 
 // Reinicia todo para una partida nueva: mapa, jugador, enemigos, proyectiles, corazones, oleada y puntos.
 void GameEngine::nuevaPartida(int mapaFijo) {
+    // Cada partida arranca limpia: el modo elegido en el menu no deja restos de
+    // la partida anterior (jefes, cine, victoria, tienda, oleadas, puntaje).
+    modo = usarDebug ? configDebug.modo : estados.modoJuego();
+    oleadas.configurar(modo == MODO_PURGATORIO);
     cargarMapa(mapaFijo >= 0 ? mapaFijo : std::rand() % NUM_MAPAS);
     int cx = ARENA_W / 2, cy = ARENA_H / 2;
     arena.libreCerca(cx, cy);
-    jugador.reiniciar(cx, cy);
     enemigos.n = 0;
     proyectiles.n = 0;
     corazones.n = 0;
@@ -2653,13 +3133,19 @@ void GameEngine::nuevaPartida(int mapaFijo) {
     avisos.n = 0;
     serpiente.activa = false;
     jefeActivo = false;
-    jefeActual = -1;
-    jefeAbatido = false;
+    numJefesEncuentro = 0;
     corazonRoto = false;
+    partidaGanada = false;
+    ultimoJefePurg = -1;
     cineFase = -1;
     cineTimer = cineLinea = 0;
     rojoBorde = 0;
-    for (int i = 0; i < NUM_JEFES; i++) jefesVencidos[i] = false;
+    for (int i = 0; i < NUM_JEFES; i++) {
+        jefesEncuentro[i] = false;
+        jefesAbatidos[i] = false;
+        vidaMaxJefe[i] = 0;
+        jefesVencidos[i] = false;
+    }
     oleadas.reiniciar();
     efectos = EfectosMejoras{};          // cada partida empieza sin mejoras
     tienda.reiniciar();
@@ -2667,6 +3153,96 @@ void GameEngine::nuevaPartida(int mapaFijo) {
     puntaje = 0;
     esperando = true;
     pausaOleada = 20;
+
+    // Capa de configuracion (debug o password). Solo cambia parametros de
+    // inicializacion: reutiliza jugador, tienda, oleadas, jefes y mapas.
+    long long oleadaInicial = 1;
+    bool vidaInfinita = hpInfinitaSesion && !usarDebug;
+    if (usarDebug) {
+        oleadaInicial = configDebug.oleadaInicial;
+        if (oleadaInicial < 1) oleadaInicial = 1;
+        if (oleadaInicial > WAVE_MAX) oleadaInicial = WAVE_MAX;
+        vidaInfinita = configDebug.vidaInfinita;
+        for (int t = 0; t < M_TOTAL; t++) {
+            if (!configDebug.habilidades[t]) continue;
+            TiendaMejoras::aplicarMejora(t, efectos);
+            tienda.marcarAdquirida(t);
+        }
+    }
+    jugador.reiniciar(cx, cy);
+    jugador.aplicarMejoras(efectos);
+    jugador.activarVidaInfinita(vidaInfinita);
+    // Empezar en la oleada N: se marca N-1 como completada para que el primer
+    // lanzamiento sea N y no se repitan oleadas anteriores.
+    oleadas.fijarOleada(oleadaInicial > 1 ? oleadaInicial - 1 : 0);
+
+    // Encuentro de jefes forzado desde el menu debug: arranca de inmediato.
+    if (usarDebug && configDebug.encuentro != ENC_NORMAL) {
+        int ids[MAX_JEFES_SIMULTANEOS];
+        int n = 0;
+        elegirJefesDebug(ids, n);
+        if (n > 0) iniciarEncuentroJefes(ids, n);
+    }
+}
+
+// Limpia todo modificador temporal (vida infinita, debug, password, seleccion)
+// al volver al menu principal.
+void GameEngine::reiniciarTransitorios() {
+    usarDebug = false;
+    hpInfinitaSesion = false;
+    configDebug.reiniciar();
+    jugador.activarVidaInfinita(false);
+    passwordEntrada.clear();
+    passwordError.clear();
+    passwordCuadro = 0;
+    debugSeccion = 0;
+    debugSel = 0;
+    debugEditandoOleada = false;
+    debugBufferOleada.clear();
+    debugMensaje.clear();
+    debugCuadro = 0;
+}
+
+// Detecta cambios de estado para limpiar la entrada de password y la
+// configuracion debug al entrar en cada pantalla.
+void GameEngine::sincronizarEstado(EstadoPartida antes) {
+    EstadoPartida ahora = estados.actual();
+    if (ahora == antes) return;
+    if (ahora == E_MENU) {
+        reiniciarTransitorios();
+    }
+    else if (ahora == E_PASSWORD) {
+        passwordEntrada.clear();
+        passwordError.clear();
+        passwordCuadro = 0;
+    }
+    else if (ahora == E_DEBUG) {
+        configDebug.reiniciar();
+        debugSeccion = 0;
+        debugSel = 0;
+        debugEditandoOleada = false;
+        debugBufferOleada.clear();
+        debugMensaje.clear();
+        debugCuadro = 0;
+    }
+}
+
+// Password IamJune: inicia una partida nueva de Historia con vida infinita.
+void GameEngine::iniciarPartidaPassword() {
+    usarDebug = false;
+    hpInfinitaSesion = true;
+    estados.fijarModo(MODO_HISTORIA);
+    nuevaPartida();
+    estados.forzarJugando();
+}
+
+// Boton START GAME del menu debug: aplica la configuracion elegida.
+void GameEngine::iniciarPartidaDebug() {
+    usarDebug = true;
+    hpInfinitaSesion = false;
+    estados.fijarModo(configDebug.modo);
+    nuevaPartida();
+    if (estados.actual() != E_CINE) estados.forzarJugando();
 }
 
 // Ciclo principal: ejecuta un cuadro y espera lo que falte hasta completar 33 ms.
@@ -2686,20 +3262,33 @@ int GameEngine::ejecutar() {
 // Un cuadro: procesa comandos y estados corre la logica solo si se esta jugando, y dibuja.
 // En la tienda no corre logica(): enemigos, proyectiles, tiempos y escudo quedan congelados.
 void GameEngine::cuadro() {
+    EstadoPartida antes = estados.actual();
+    if (antes == E_PASSWORD) {
+        procesarPassword(input.leerTeclas());
+        sincronizarEstado(antes);
+        if (!salir) dibujar();
+        return;
+    }
+    if (antes == E_DEBUG) {
+        procesarDebug(input.leerTeclas());
+        sincronizarEstado(antes);
+        if (!salir) dibujar();
+        return;
+    }
     std::vector<Comando> cmds = input.leerComandos();
-    if (estados.actual() == E_BOOT) {
+    if (antes == E_BOOT) {
         // Secuencia de arranque: 5 lineas (16 cuadros cada una) + pausa limpia.
         bootFrame++;
         if (bootFrame >= 5 * 16 + 30) estados.terminarBoot();
         if (!salir) dibujar();
         return;
     }
-    if (estados.actual() == E_TIENDA) {
+    if (antes == E_TIENDA) {
         procesarTienda(cmds);
         if (!salir) dibujar();
         return;
     }
-    if (estados.actual() == E_CINE) {
+    if (antes == E_CINE) {
         actualizarCine();
         if (!salir) dibujar();
         return;
@@ -2711,9 +3300,255 @@ void GameEngine::cuadro() {
         if (navegar) audio.seleccion();
     }
     if (salir) return;
-    if (iniciar) nuevaPartida();
+    if (iniciar) {
+        // Partida normal desde el menu: nunca hereda debug ni vida infinita.
+        usarDebug = false;
+        hpInfinitaSesion = false;
+        nuevaPartida();
+    }
     if (estados.actual() == E_JUGANDO) logica(cmds);
+    sincronizarEstado(antes);
     dibujar();
+}
+
+// Pantalla de password: captura texto, retroceso, ENTER y ESC.
+void GameEngine::procesarPassword(const std::vector<int>& teclas) {
+    passwordCuadro++;
+    for (size_t i = 0; i < teclas.size(); i++) {
+        int k = teclas[i];
+        if (k == TECLA_ESC) {
+            passwordEntrada.clear();
+            passwordError.clear();
+            estados.volverAlMenu();
+            return;
+        }
+        if (k == '\n' || k == '\r' || k == KEY_ENTER) {
+            if (passwordEntrada == "IamJune") {
+                passwordEntrada.clear();
+                passwordError.clear();
+                audio.seleccion();
+                iniciarPartidaPassword();
+                return;
+            }
+            if (passwordEntrada == "MothLogic") {
+                passwordEntrada.clear();
+                passwordError.clear();
+                audio.seleccion();
+                configDebug.reiniciar();
+                estados.abrirDebug();
+                return;
+            }
+            passwordEntrada.clear();
+            passwordError = "PASSWORD INVALIDO";
+            continue;
+        }
+        if (k == KEY_BACKSPACE || k == 127 || k == 8) {
+            if (!passwordEntrada.empty()) passwordEntrada.pop_back();
+            passwordError.clear();
+            continue;
+        }
+        if (k >= 32 && k <= 126) {
+            if ((int)passwordEntrada.size() < MAX_PASSWORD) {
+                passwordEntrada.push_back((char)k);
+                passwordError.clear();
+            }
+        }
+    }
+}
+
+// Filas de cada seccion del menu debug (se derivan de los catalogos existentes).
+int GameEngine::filasSeccionDebug(int seccion) {
+    if (seccion == 0) return M_TOTAL;
+    if (seccion == 1) return 3 + NUM_JEFES + 1;
+    if (seccion == 2) return 7;
+    return 8;
+}
+
+// Menu debug: navegacion por teclado, edicion numerica de oleada y acciones.
+void GameEngine::procesarDebug(const std::vector<int>& teclas) {
+    debugCuadro++;
+    for (size_t i = 0; i < teclas.size(); i++) {
+        int k = teclas[i];
+        if (debugEditandoOleada) {
+            if (k == TECLA_ESC) {
+                debugEditandoOleada = false;
+                debugBufferOleada.clear();
+                debugMensaje = "Edicion cancelada";
+            }
+            else if (k == '\n' || k == '\r' || k == KEY_ENTER) {
+                if (debugBufferOleada.empty()) {
+                    debugMensaje = "Oleada invalida: escribe un entero positivo";
+                }
+                else {
+                    long long valor = 0;
+                    bool ok = true;
+                    for (size_t d = 0; d < debugBufferOleada.size(); d++) {
+                        int dig = debugBufferOleada[d] - '0';
+                        if (dig < 0 || dig > 9) { ok = false; break; }
+                        if (valor > (WAVE_MAX - dig) / 10) { valor = WAVE_MAX; ok = true; break; }
+                        valor = valor * 10 + dig;
+                    }
+                    if (!ok || valor < 1) {
+                        debugMensaje = "Oleada invalida: minimo 1";
+                    }
+                    else {
+                        if (valor > WAVE_MAX) valor = WAVE_MAX;
+                        configDebug.oleadaInicial = valor;
+                        debugMensaje = "Oleada inicial fijada en " + std::to_string(valor);
+                    }
+                }
+                debugEditandoOleada = false;
+                debugBufferOleada.clear();
+            }
+            else if (k == KEY_BACKSPACE || k == 127 || k == 8) {
+                if (!debugBufferOleada.empty()) debugBufferOleada.pop_back();
+            }
+            else if (k >= '0' && k <= '9') {
+                if (debugBufferOleada.size() < 18) debugBufferOleada.push_back((char)k);
+            }
+            continue;
+        }
+
+        if (k == TECLA_ESC) {
+            estados.volverAlMenu();
+            return;
+        }
+        if (k == '\t') {
+            debugSeccion = (debugSeccion + 1) % 4;
+            debugSel = 0;
+            debugMensaje.clear();
+            continue;
+        }
+        if (k >= '1' && k <= '4') {
+            debugSeccion = k - '1';
+            debugSel = 0;
+            debugMensaje.clear();
+            continue;
+        }
+        int filas = filasSeccionDebug(debugSeccion);
+        if (k == KEY_UP || k == 'w' || k == 'W') {
+            debugSel = (debugSel + filas - 1) % filas;
+            debugMensaje.clear();
+            continue;
+        }
+        if (k == KEY_DOWN || k == 's' || k == 'S') {
+            debugSel = (debugSel + 1) % filas;
+            debugMensaje.clear();
+            continue;
+        }
+        bool izquierda = (k == KEY_LEFT || k == 'a' || k == 'A');
+        bool derecha = (k == KEY_RIGHT || k == 'd' || k == 'D');
+        bool activar = (k == '\n' || k == '\r' || k == KEY_ENTER || k == ' ');
+        if (!izquierda && !derecha && !activar) continue;
+
+        if (debugSeccion == 0) {
+            if (activar || izquierda || derecha) {
+                configDebug.habilidades[debugSel] = !configDebug.habilidades[debugSel];
+                debugMensaje = std::string(definicionMejora(debugSel).nombre) +
+                    (configDebug.habilidades[debugSel] ? ": ON" : ": OFF");
+            }
+        }
+        else if (debugSeccion == 1) {
+            int nBoss = 3 + NUM_JEFES;
+            if (debugSel <= 2) {
+                if (izquierda || derecha) {
+                    debugSel = (debugSel + (derecha ? 1 : 2)) % 3;
+                }
+                if (activar || izquierda || derecha) {
+                    if (debugSel == 0) configDebug.encuentro = ENC_NORMAL;
+                    else if (debugSel == 1) configDebug.encuentro = ENC_ALEATORIO;
+                    else configDebug.encuentro = ENC_ALEATORIO_MULTI;
+                    for (int b = 0; b < NUM_JEFES; b++) configDebug.jefes[b] = false;
+                    debugMensaje = (debugSel == 0) ? "Encuentro: normal"
+                        : (debugSel == 1 ? "Encuentro: aleatorio (1 jefe)" : "Encuentro: aleatorio multi-jefe");
+                }
+            }
+            else if (debugSel < nBoss) {
+                int b = debugSel - 3;
+                if (configDebug.jefes[b]) {
+                    configDebug.jefes[b] = false;
+                    if (configDebug.encuentro == ENC_SELECCION && configDebug.numJefesSeleccionados() == 0)
+                        configDebug.encuentro = ENC_NORMAL;
+                    debugMensaje = std::string(nombreJefe(b)) + ": fuera";
+                }
+                else {
+                    if (b == JEFE_JUEGO) {
+                        for (int j = 0; j < NUM_JEFES; j++) configDebug.jefes[j] = false;
+                        configDebug.jefes[JEFE_JUEGO] = true;
+                    }
+                    else {
+                        if (configDebug.jefes[JEFE_JUEGO]) configDebug.jefes[JEFE_JUEGO] = false;
+                        if (configDebug.numJefesSeleccionados() >= MAX_JEFES_SIMULTANEOS) {
+                            debugMensaje = "Maximo " + std::to_string(MAX_JEFES_SIMULTANEOS) + " jefes a la vez";
+                            continue;
+                        }
+                        configDebug.jefes[b] = true;
+                    }
+                    configDebug.encuentro = ENC_SELECCION;
+                    debugMensaje = std::string(nombreJefe(b)) + ": seleccionado";
+                }
+            }
+            else {
+                configDebug.simultaneo = !configDebug.simultaneo;
+                debugMensaje = configDebug.simultaneo ? "Jefes simultaneos: ON" : "Jefes simultaneos: OFF";
+            }
+        }
+        else if (debugSeccion == 2) {
+            auto ajustar = [this](long long delta) {
+                long long v = configDebug.oleadaInicial + delta;
+                if (v < 1) v = 1;
+                if (v > WAVE_MAX) v = WAVE_MAX;
+                configDebug.oleadaInicial = v;
+                debugMensaje = "Oleada inicial: " + std::to_string(v);
+            };
+            if (activar && debugSel == 0) {
+                debugEditandoOleada = true;
+                debugBufferOleada = std::to_string(configDebug.oleadaInicial);
+                debugMensaje.clear();
+                continue;
+            }
+            if (activar) {
+                static const long long pasos[6] = { -1000, -100, -1, 1, 100, 1000 };
+                ajustar(pasos[debugSel - 1]);
+            }
+            else if (izquierda) ajustar(-1);
+            else if (derecha) ajustar(1);
+        }
+        else {
+            if (debugSel == 0) {
+                configDebug.modo = (configDebug.modo == MODO_HISTORIA) ? MODO_PURGATORIO : MODO_HISTORIA;
+                debugMensaje = configDebug.modo == MODO_PURGATORIO ? "Modo: PURGATORIO" : "Modo: HISTORIA";
+            }
+            else if (debugSel == 1) {
+                configDebug.vidaInfinita = !configDebug.vidaInfinita;
+                debugMensaje = configDebug.vidaInfinita ? "Vida infinita: ON" : "Vida infinita: OFF";
+            }
+            else if (debugSel == 2) {
+                configDebug.simultaneo = !configDebug.simultaneo;
+                debugMensaje = configDebug.simultaneo ? "Jefes simultaneos: ON" : "Jefes simultaneos: OFF";
+            }
+            else if (debugSel == 3) {
+                debugSeccion = 2;
+                debugSel = 0;
+                debugMensaje.clear();
+            }
+            else if (debugSel == 5 && (activar || izquierda || derecha)) {
+                audio.seleccion();
+                iniciarPartidaDebug();
+                return;
+            }
+            else if (debugSel == 6 && (activar || izquierda || derecha)) {
+                configDebug.reiniciar();
+                debugEditandoOleada = false;
+                debugBufferOleada.clear();
+                debugMensaje = "Configuracion restablecida";
+            }
+            else if (debugSel == 7 && (activar || izquierda || derecha)) {
+                estados.volverAlMenu();
+                return;
+            }
+        }
+    }
 }
 
 // Tienda: solo se acepta 1, 2, 3 (una unica eleccion) y Q/Esc para salir.
@@ -2761,13 +3596,22 @@ void GameEngine::actualizarEntidades() {
         // Solo se dispara cuando el arquero, el mago o el jefe crean el proyectil.
         if (Proyectiles::crear(proyectiles, x, y, vx, vy)) audio.disparo();
     };
-    Enemigos::actualizar(enemigos, jugador.pos, disparar, oleadas.oleadaActual());
+    // La velocidad de los enemigos sube con la oleada. Purgatorio escala mas
+    // rapido (hasta 110 niveles = 2.7x); Historia conserva el tope original (60 = 1.94x).
+    // El calculo usa 64 bits y se acota antes de pasarlo a int: oleadas enormes
+    // no desbordan ni vuelven locos a los enemigos.
+    long long oActual = oleadas.oleadaActualLL();
+    long long nivelLL = (modo == MODO_PURGATORIO)
+        ? std::min<long long>(110, oActual * 3 / 2)
+        : std::min<long long>(60, oActual);
+    Enemigos::actualizar(enemigos, jugador.pos, disparar, (int)nivelLL);
     Jefe::actualizar(enemigos, jugador.pos, disparar, [this]() { colocarBomba(); });
-    // Cada jefe tiene su IA modular; solo corre la del jefe activo.
-    if (jefeActual == JEFE_SERPIENTE) serpiente.actualizar(arena, jugador.pos);
-    if (jefeActual == JEFE_COPIA) Copia::actualizar(enemigos, jugador.pos);
-    if (jefeActual == JEFE_MIMICO) Mimico::actualizar(enemigos, arena, jugador.pos, disparar);
-    if (jefeActual == JEFE_ROBOT) Robot::actualizar(enemigos, avisos, arena, jugador.pos, disparar);
+    // Cada jefe tiene su IA modular; con varios jefes a la vez, cada una recorre
+    // solo las entidades de su tipo y conserva sus propios temporizadores.
+    if (jefesEncuentro[JEFE_SERPIENTE] && serpiente.activa) serpiente.actualizar(arena, jugador.pos);
+    if (jefesEncuentro[JEFE_COPIA]) Copia::actualizar(enemigos, jugador.pos);
+    if (jefesEncuentro[JEFE_MIMICO]) Mimico::actualizar(enemigos, arena, jugador.pos, disparar);
+    if (jefesEncuentro[JEFE_ROBOT]) Robot::actualizar(enemigos, avisos, arena, jugador.pos, disparar);
     Enemigos::mover(enemigos);
     Proyectiles::mover(proyectiles);
     actualizarBombas();
@@ -2807,7 +3651,7 @@ void GameEngine::actualizarMuros() {
         muros.prev[2 * i + 1] = p[1];
 
         if (muros.espera[i] > 0) muros.espera[i]--;
-        if (muros.espera[i] == 0 && jefeActual == JEFE_JUEGO) {
+        if (muros.espera[i] == 0 && jefesEncuentro[JEFE_JUEGO] && !jefesAbatidos[JEFE_JUEGO]) {
             int32_t ox = p[0] + aFijo(1), oy = p[1];
             int64_t dx = (int64_t)jugador.pos[0] - ox, dy = (int64_t)jugador.pos[1] - oy;
             int64_t m = std::max<int64_t>(std::abs(dx), 2 * std::abs(dy));
@@ -2847,11 +3691,23 @@ void GameEngine::actualizarEscudo() {
     }
 }
 
-// Unico punto donde el jugador recibe dano: si el escudo lo bloquea o la
-// invulnerabilidad lo impide, no suena el efecto de herido.
+// Dano de los golpes enemigos: 1 en Historia; en Purgatorio sube con la oleada.
+int GameEngine::danoEnemigo() const {
+    if (modo != MODO_PURGATORIO) return 1;
+    long long o = oleadas.oleadaActualLL();
+    if (o >= PURG_DANO3_OLEADA) return 3;
+    if (o >= PURG_DANO2_OLEADA) return 2;
+    return 1;
+}
+
+// Unico punto donde el jugador recibe dano (enemigos, jefes, proyectiles,
+// explosiones y muros pasan por aqui): si el escudo lo bloquea o la
+// invulnerabilidad lo impide, no suena el efecto de herido. Con vida infinita
+// no se descuenta vida ni se gasta el escudo.
 bool GameEngine::danoAlJugador() {
+    if (jugador.vidaInfinita) return false;
     if (escudoAbsorbe()) return false;
-    bool murio = jugador.recibirDano();
+    bool murio = jugador.recibirDano(danoEnemigo());
     if (jugador.danoAplicado()) audio.dano();
     return murio;
 }
@@ -2962,7 +3818,7 @@ bool GameEngine::revisarColisiones() {
                 if (serpiente.vida <= 0) {
                     serpiente.vida = 0;
                     serpiente.activa = false;
-                    jefeAbatido = true;
+                    if (jefesEncuentro[JEFE_SERPIENTE]) jefesAbatidos[JEFE_SERPIENTE] = true;
                 }
             }
         }
@@ -3022,18 +3878,20 @@ void GameEngine::limpiarMuertos() {
             int t = enemigos.tipo[i];
             if (t == JEFE || t == COPIA || t == ROBOT) {
                 puntaje += 1000;           // los jefes solo sueltan corazon al ser golpeados
-                if (t != JEFE || jefeActual == JEFE_ORIGINAL) jefeAbatido = true;
+                int id = idJefeDeTipo(t);
+                if (id >= 0 && jefesEncuentro[id]) jefesAbatidos[id] = true;
             }
             else if (t == MIMICO) {
                 if (enemigos.aux[i] == 1) {
                     puntaje += 1000;
-                    jefeAbatido = true;
+                    if (jefesEncuentro[JEFE_MIMICO]) jefesAbatidos[JEFE_MIMICO] = true;
                 }
                 // Copia descartable: desaparece sin puntos ni aviso al jefe.
             }
             else if (t == CORAZON_JUEGO) {
                 puntaje += 5000;
                 corazonRoto = true;
+                if (jefesEncuentro[JEFE_JUEGO]) jefesAbatidos[JEFE_JUEGO] = true;
             }
             else {
                 puntaje += 10;
@@ -3090,24 +3948,33 @@ void GameEngine::recogerCorazones() {
 void GameEngine::pedirOleada() {
     // Durante un jefe no hay oleadas normales: el jefe avisa cuando cae.
     if (jefeActivo) {
-        if (jefeActual == JEFE_JUEGO) {
-            if (corazonRoto) iniciarCineFinal();
+        if (jefesEncuentro[JEFE_JUEGO]) {
+            if (corazonRoto && !partidaGanada) iniciarCineFinal();
             return;
         }
-        if (jefeAbatido) terminarJefe();
+        if (todosJefesAbatidos()) terminarJefe();
         return;
     }
     if (!oleadas.terminada(enemigos.n)) return;
     if (!esperando) {
         esperando = true;
-        pausaOleada = 45;
+        long long oleada = oleadas.oleadaActualLL();
+        // Purgatorio: la espera entre oleadas se acorta con el tiempo (con tope).
+        pausaOleada = (modo == MODO_PURGATORIO)
+            ? std::max(10, 45 - (int)std::min<long long>(oleada / 2, 35)) : 45;
         proyectiles.n = 0;
         rondasCompletadas++;
-        // Progresion infinita: cada hito lanza su jefe una sola vez. El ultimo
-        // (El Juego) exige que todos los anteriores esten vencidos.
-        int id = jefeParaOleada(oleadas.oleadaActual());
-        if (id >= 0) {
-            iniciarJefe(id);
+        int ids[MAX_JEFES_SIMULTANEOS];
+        int n = 0;
+        if (modo == MODO_PURGATORIO) {
+            if (oleada > 0 && oleada % HITO_JEFE_PURGATORIO == 0)
+                elegirJefesPurgatorio(oleada, ids, n);
+        }
+        else {
+            elegirJefesEncuentro(oleada, ids, n);
+        }
+        if (n > 0) {
+            iniciarEncuentroJefes(ids, n);
             return;
         }
         siguienteMapa();
@@ -3126,7 +3993,7 @@ void GameEngine::pedirOleada() {
 // Devuelve el JefeId que corresponde a esta oleada, o -1. Un jefe ya vencido
 // nunca vuelve a aparecer (el registro jefesVencidos lo impide). El Juego solo se
 // desbloquea cuando los cinco jefes anteriores estan marcados como vencidos.
-int GameEngine::jefeParaOleada(int oleada) const {
+int GameEngine::jefeParaOleada(long long oleada) const {
     for (int i = 0; i < NUM_JEFES; i++) {
         if (jefesVencidos[i]) continue;
         if (oleada != HITOS_JEFE[i]) continue;
@@ -3139,12 +4006,122 @@ int GameEngine::jefeParaOleada(int oleada) const {
     return -1;
 }
 
-// Prepara la arena vacia y el jefe indicado, conservando vida y mejoras del
-// jugador y limpiando todo lo que hubiera del encuentro anterior.
-void GameEngine::iniciarJefe(int id) {
+// Historia: arma el encuentro de esta oleada. El jefe del hito es obligatorio;
+// desde ciertas oleadas puede venir con 1 o 2 acompanantes ya vencidos. El jefe
+// final nunca comparte escenario.
+void GameEngine::elegirJefesEncuentro(long long oleada, int* ids, int& n) {
+    n = 0;
+    int prim = jefeParaOleada(oleada);
+    if (prim < 0) return;
+    ids[n++] = prim;
+    if (prim == JEFE_JUEGO) return;
+    if (oleada < HIST_OLEADA_DOBLE_MIN || n >= MAX_JEFES_SIMULTANEOS) return;
+    if (std::rand() % 100 >= HIST_PROB_DOBLE) return;
+    int cand[NUM_JEFES];
+    int nc = 0;
+    for (int i = 0; i < JEFE_JUEGO; i++)
+        if (i != prim && jefesVencidos[i]) cand[nc++] = i;
+    if (nc == 0) return;
+    int pick = cand[std::rand() % nc];
+    ids[n++] = pick;
+    if (oleada < HIST_OLEADA_TRIPLE_MIN || n >= MAX_JEFES_SIMULTANEOS) return;
+    if (std::rand() % 100 >= HIST_PROB_TRIPLE) return;
+    int cand2[NUM_JEFES];
+    int nc2 = 0;
+    for (int k = 0; k < nc; k++)
+        if (cand[k] != pick) cand2[nc2++] = cand[k];
+    if (nc2 > 0) ids[n++] = cand2[std::rand() % nc2];
+}
+
+// Purgatorio: jefe al azar entre los 5 normales (nunca el jefe final), sin
+// repetir el de la ronda anterior. La probabilidad de acompanantes sube con la
+// oleada y hay un tope de MAX_JEFES_SIMULTANEOS.
+void GameEngine::elegirJefesPurgatorio(long long oleada, int* ids, int& n) {
+    n = 0;
+    int prim = std::rand() % POOL_JEFES_PURGATORIO;
+    if (prim == ultimoJefePurg && POOL_JEFES_PURGATORIO > 1)
+        prim = (prim + 1 + std::rand() % (POOL_JEFES_PURGATORIO - 1)) % POOL_JEFES_PURGATORIO;
+    ultimoJefePurg = prim;
+    ids[n++] = prim;
+
+    long long oleadaAcotada = std::min<long long>(oleada, WAVE_MAX);
+    int probDoble = (int)std::min<long long>(PURG_PROB_DOBLE_MAX,
+        PURG_PROB_DOBLE_BASE + oleadaAcotada * PURG_PROB_DOBLE_INC);
+    if (n >= MAX_JEFES_SIMULTANEOS) return;
+    if (std::rand() % 100 >= probDoble) return;
+    int cand[POOL_JEFES_PURGATORIO];
+    int nc = 0;
+    for (int i = 0; i < POOL_JEFES_PURGATORIO; i++)
+        if (i != ids[0]) cand[nc++] = i;
+    if (nc == 0) return;
+    int pick = cand[std::rand() % nc];
+    ids[n++] = pick;
+
+    if (oleada < PURG_OLEADA_TRIPLE || n >= MAX_JEFES_SIMULTANEOS) return;
+    int prob3 = (int)std::min<long long>(PURG_PROB_TRIPLE_MAX,
+        PURG_PROB_TRIPLE_BASE + (oleadaAcotada - PURG_OLEADA_TRIPLE) * PURG_PROB_TRIPLE_INC);
+    if (std::rand() % 100 >= prob3) return;
+    int cand2[POOL_JEFES_PURGATORIO];
+    int nc2 = 0;
+    for (int k = 0; k < nc; k++)
+        if (cand[k] != pick) cand2[nc2++] = cand[k];
+    if (nc2 > 0) ids[n++] = cand2[std::rand() % nc2];
+}
+
+// Menu debug: arma el encuentro elegido reutilizando los mismos JefeId y el
+// mismo iniciarEncuentroJefes() del juego normal.
+void GameEngine::elegirJefesDebug(int* ids, int& n) {
+    n = 0;
+    if (configDebug.encuentro == ENC_SELECCION) {
+        for (int i = 0; i < NUM_JEFES && n < MAX_JEFES_SIMULTANEOS; i++) {
+            if (!configDebug.jefes[i]) continue;
+            ids[n++] = i;
+            if (!configDebug.simultaneo) break;
+        }
+    }
+    else if (configDebug.encuentro == ENC_ALEATORIO) {
+        ids[n++] = std::rand() % NUM_JEFES;
+    }
+    else if (configDebug.encuentro == ENC_ALEATORIO_MULTI) {
+        if (!configDebug.simultaneo || MAX_JEFES_SIMULTANEOS <= 1) {
+            ids[n++] = std::rand() % NUM_JEFES;
+            return;
+        }
+        int pool[NUM_JEFES];
+        int np = 0;
+        for (int i = 0; i < NUM_JEFES; i++)
+            if (i != JEFE_JUEGO) pool[np++] = i;
+        for (int i = 0; i < np; i++) {
+            int j = i + std::rand() % (np - i);
+            std::swap(pool[i], pool[j]);
+        }
+        int deseados = 2 + std::rand() % 2;
+        if (deseados > MAX_JEFES_SIMULTANEOS) deseados = MAX_JEFES_SIMULTANEOS;
+        if (deseados > np) deseados = np;
+        for (int i = 0; i < deseados; i++) ids[n++] = pool[i];
+    }
+}
+
+bool GameEngine::todosJefesAbatidos() const {
+    if (numJefesEncuentro == 0) return false;
+    for (int i = 0; i < NUM_JEFES; i++)
+        if (jefesEncuentro[i] && !jefesAbatidos[i]) return false;
+    return true;
+}
+
+// Escala de vida de los jefes en Purgatorio (Historia siempre 100%).
+int GameEngine::pctVidaJefe() const {
+    if (modo != MODO_PURGATORIO) return 100;
+    long long o = std::min<long long>(oleadas.oleadaActualLL(), WAVE_MAX);
+    long long pct = PURG_VIDA_JEFE_BASE + o * PURG_VIDA_JEFE_POR_OLEADA;
+    if (pct > PURG_VIDA_JEFE_MAX) pct = PURG_VIDA_JEFE_MAX;
+    return (int)pct;
+}
+
+// Prepara la arena y TODOS los jefes del encuentro, conservando vida y mejoras
+// del jugador y limpiando lo que hubiera del encuentro anterior.
+void GameEngine::iniciarEncuentroJefes(const int* ids, int n) {
     jefeActivo = true;
-    jefeActual = id;
-    jefeAbatido = false;
     corazonRoto = false;
     esperando = false;
     pausaOleada = 0;
@@ -3156,10 +4133,16 @@ void GameEngine::iniciarJefe(int id) {
     muros.n = 0;
     avisos.n = 0;
     serpiente.activa = false;
+    numJefesEncuentro = 0;
+    for (int i = 0; i < NUM_JEFES; i++) {
+        jefesEncuentro[i] = false;
+        jefesAbatidos[i] = false;
+        vidaMaxJefe[i] = 0;
+    }
 
-    // El jefe original conserva su arena con obstaculos; los nuevos jefes usan
-    // solo el borde para que su movimiento no quede trabado.
-    if (id == JEFE_ORIGINAL) {
+    // El jefe original solo conserva su arena con obstaculos; los demas jefes y
+    // cualquier encuentro multiple usan solo el borde para no quedar trabados.
+    if (n == 1 && ids[0] == JEFE_ORIGINAL) {
         if (!arena.cargar("boss.txt")) arena.generarSoloBordes();
     }
     else {
@@ -3167,46 +4150,104 @@ void GameEngine::iniciarJefe(int id) {
     }
 
     int px = ARENA_W / 2, py = ARENA_H - 4;
+    arena.libreCerca(px, py);
     jugador.pos[0] = jugador.prev[0] = aFijo(px);
     jugador.pos[1] = jugador.prev[1] = aFijo(py);
     jugador.vel[0] = jugador.vel[1] = 0;
     jugador.inmune = INMUNE_JUGADOR;
 
-    switch (id) {
-    case JEFE_ORIGINAL:
-        Jefe::agregar(enemigos, aFijo(ARENA_W / 2 - 1), aFijo(3));
-        break;
-    case JEFE_SERPIENTE:
-        serpiente.reiniciar(ARENA_W / 2, ARENA_H / 2 - 3, DERECHA);
-        break;
-    case JEFE_COPIA:
-        Copia::agregar(enemigos, aFijo(ARENA_W / 2), aFijo(4));
-        break;
-    case JEFE_MIMICO: {
-        int cx = ARENA_W / 2, cy = 4;
-        arena.libreCerca(cx, cy);
-        Mimico::agregar(enemigos, aFijo(cx), aFijo(cy));
-        Mimico::clonar(enemigos, arena);
-        break;
+    int pct = pctVidaJefe();
+    for (int k = 0; k < n && k < MAX_JEFES_SIMULTANEOS; k++) {
+        int id = ids[k];
+        if (id < 0 || id >= NUM_JEFES) continue;
+        if (id == JEFE_JUEGO) {
+            iniciarJuegoFinal();
+            return;
+        }
+        // Puntos de aparicion separados para que los jefes no nazcan juntos.
+        int sx, sy;
+        if (k == 0) { sx = ARENA_W / 2; sy = 4; }
+        else if (k == 1) { sx = ARENA_W / 4; sy = 5; }
+        else { sx = ARENA_W * 3 / 4; sy = 5; }
+
+        jefesEncuentro[id] = true;
+        jefesAbatidos[id] = false;
+        numJefesEncuentro++;
+        switch (id) {
+        case JEFE_ORIGINAL: {
+            int cx = sx - 1, cy = sy;
+            Jefe::agregar(enemigos, aFijo(cx), aFijo(cy));
+            int idx = (int)enemigos.n - 1;
+            if (idx >= 0) {
+                enemigos.vida[idx] = enemigos.vida[idx] * pct / 100;
+                if (enemigos.vida[idx] < 1) enemigos.vida[idx] = 1;
+                vidaMaxJefe[id] = enemigos.vida[idx];
+            }
+            break;
+        }
+        case JEFE_SERPIENTE: {
+            int hx = sx, hy = std::min(sy + 2, ARENA_H / 2);
+            serpiente.reiniciar(hx, hy, DERECHA);
+            serpiente.vida = serpiente.vidaMax = std::max(1, VIDA_SERPIENTE * pct / 100);
+            vidaMaxJefe[id] = serpiente.vidaMax;
+            break;
+        }
+        case JEFE_COPIA: {
+            int cx = sx, cy = sy;
+            arena.libreCerca(cx, cy);
+            Copia::agregar(enemigos, aFijo(cx), aFijo(cy));
+            int idx = (int)enemigos.n - 1;
+            if (idx >= 0) {
+                enemigos.vida[idx] = enemigos.vida[idx] * pct / 100;
+                if (enemigos.vida[idx] < 1) enemigos.vida[idx] = 1;
+                vidaMaxJefe[id] = enemigos.vida[idx];
+            }
+            break;
+        }
+        case JEFE_MIMICO: {
+            int cx = sx, cy = sy;
+            arena.libreCerca(cx, cy);
+            Mimico::agregar(enemigos, aFijo(cx), aFijo(cy));
+            int idx = (int)enemigos.n - 1;
+            if (idx >= 0) {
+                enemigos.vida[idx] = enemigos.vida[idx] * pct / 100;
+                if (enemigos.vida[idx] < 1) enemigos.vida[idx] = 1;
+                vidaMaxJefe[id] = enemigos.vida[idx];
+            }
+            Mimico::clonar(enemigos, arena);
+            break;
+        }
+        case JEFE_ROBOT: {
+            int cx = sx, cy = sy;
+            arena.libreCerca(cx, cy);
+            Robot::agregar(enemigos, aFijo(cx), aFijo(cy));
+            int idx = (int)enemigos.n - 1;
+            if (idx >= 0) {
+                enemigos.vida[idx] = enemigos.vida[idx] * pct / 100;
+                if (enemigos.vida[idx] < 1) enemigos.vida[idx] = 1;
+                vidaMaxJefe[id] = enemigos.vida[idx];
+            }
+            break;
+        }
+        default:
+            break;
+        }
     }
-    case JEFE_ROBOT:
-        Robot::agregar(enemigos, aFijo(ARENA_W / 2), aFijo(4));
-        break;
-    case JEFE_JUEGO:
-        iniciarJuegoFinal();
-        break;
-    default:
-        break;
-    }
+    if (numJefesEncuentro == 0) jefeActivo = false;
 }
 
-// Jefe vencido: se registra la derrota, se limpian sus amenazas y las oleadas
-// normales continuan desde la misma oleada + 1.
+// Encuentro vencido: en Historia se registran las derrotas, se limpian las
+// amenazas y las oleadas normales continuan desde la misma oleada + 1.
+// En Purgatorio no se registran jefes vencidos: pueden volver a salir.
 void GameEngine::terminarJefe() {
-    if (jefeActual >= 0 && jefeActual < NUM_JEFES) jefesVencidos[jefeActual] = true;
+    for (int i = 0; i < NUM_JEFES; i++) {
+        if (jefesEncuentro[i] && modo == MODO_HISTORIA) jefesVencidos[i] = true;
+        jefesEncuentro[i] = false;
+        jefesAbatidos[i] = false;
+        vidaMaxJefe[i] = 0;
+    }
+    numJefesEncuentro = 0;
     jefeActivo = false;
-    jefeActual = -1;
-    jefeAbatido = false;
     serpiente.activa = false;
     enemigos.n = 0;
     proyectiles.n = 0;
@@ -3215,42 +4256,40 @@ void GameEngine::terminarJefe() {
     muros.n = 0;
     avisos.n = 0;
     esperando = true;
-    pausaOleada = 60;
+    pausaOleada = (modo == MODO_PURGATORIO)
+        ? std::max(20, 60 - (int)std::min<long long>(oleadas.oleadaActualLL() / 2, 40)) : 60;
     estados.forzarJugando();
     siguienteMapa();
 }
 
-// Vida y nombre del jefe en curso, para la barra del HUD.
-void GameEngine::vidaDelJefe(int& vida, int& vidaMax, const char** nombre) const {
-    static const char* nombres[NUM_JEFES] = {
-        "El Guardian", "La Serpiente", "La Copia", "El Mago Mimico", "El Robot", "EL JUEGO"
-    };
+// Vida actual y maxima de un jefe del encuentro (para el HUD).
+bool GameEngine::vidaDeJefe(int id, int& vida, int& vidaMax) const {
     vida = 0;
     vidaMax = 0;
-    *nombre = "";
-    if (jefeActual < 0) return;
-    *nombre = nombres[jefeActual];
-    if (jefeActual == JEFE_SERPIENTE) {
+    if (id < 0 || id >= NUM_JEFES || !jefesEncuentro[id] || jefesAbatidos[id]) return false;
+    if (id == JEFE_SERPIENTE) {
+        if (!serpiente.activa) return false;
         vida = serpiente.vida;
         vidaMax = serpiente.vidaMax;
-        return;
+        return true;
     }
     int buscado = CORAZON_JUEGO;
-    int max = VIDA_CORAZON_JUEGO;
-    switch (jefeActual) {
-    case JEFE_ORIGINAL: buscado = JEFE;    max = VIDA_JEFE;    break;
-    case JEFE_COPIA:    buscado = COPIA;   max = VIDA_COPIA;   break;
-    case JEFE_MIMICO:   buscado = MIMICO;  max = VIDA_MIMICO;  break;
-    case JEFE_ROBOT:    buscado = ROBOT;   max = VIDA_ROBOT;   break;
-    default:            buscado = CORAZON_JUEGO; max = VIDA_CORAZON_JUEGO; break;
+    switch (id) {
+    case JEFE_ORIGINAL: buscado = JEFE; break;
+    case JEFE_COPIA:    buscado = COPIA; break;
+    case JEFE_MIMICO:   buscado = MIMICO; break;
+    case JEFE_ROBOT:    buscado = ROBOT; break;
+    default:            buscado = CORAZON_JUEGO; break;
     }
     for (uint32_t i = 0; i < enemigos.n; i++) {
         if (enemigos.tipo[i] != buscado) continue;
         if (buscado == MIMICO && enemigos.aux[i] != 1) continue;   // solo el real
+        if (enemigos.vida[i] <= 0) continue;
         vida = enemigos.vida[i];
-        vidaMax = max;
-        break;
+        vidaMax = vidaMaxJefe[id] > 0 ? vidaMaxJefe[id] : enemigos.vida[i];
+        return true;
     }
+    return false;
 }
 
 // Lineas exactas del jefe final (no se reescriben ni se censuran).
@@ -3271,8 +4310,12 @@ static const char* LINEAS_FINAL[4] = {
 // El corazon y los muros aparecen recien cuando termina el dialogo.
 void GameEngine::iniciarJuegoFinal() {
     jefeActivo = true;
-    jefeActual = JEFE_JUEGO;
-    jefeAbatido = false;
+    jefesEncuentro[JEFE_JUEGO] = true;
+    jefesAbatidos[JEFE_JUEGO] = false;
+    jefesAbatidos[JEFE_ORIGINAL] = jefesAbatidos[JEFE_SERPIENTE] = jefesAbatidos[JEFE_COPIA] = false;
+    jefesAbatidos[JEFE_MIMICO] = jefesAbatidos[JEFE_ROBOT] = false;
+    numJefesEncuentro = 1;
+    vidaMaxJefe[JEFE_JUEGO] = VIDA_CORAZON_JUEGO;
     corazonRoto = false;
     esperando = false;
     pausaOleada = 0;
@@ -3300,8 +4343,9 @@ void GameEngine::iniciarJuegoFinal() {
 }
 
 // El corazon llego a 0: se apagan todas las amenazas y empieza la despedida.
+// El final solo se dispara una vez por partida (partidaGanada).
 void GameEngine::iniciarCineFinal() {
-    jefeAbatido = false;
+    if (cineFase >= 0 || partidaGanada) return;
     corazonRoto = false;
     enemigos.n = 0;
     proyectiles.n = 0;
@@ -3356,10 +4400,30 @@ void GameEngine::actualizarCine() {
             }
         }
         else if (t >= n * CINE_LINEA + CINE_ANTES_DE_APAGAR) {
-            // Cierre: sin musica, sin juego, sin menu. ejecutar() restaura la
-            // terminal (endwin) y libera el audio al salir del bucle.
-            audio.detenerMusica();
-            salir = true;
+            // Cierre de Historia: se apagan las amenazas, se marca la partida como
+            // ganada (una sola vez) y se pasa a la pantalla de victoria. Desde
+            // ahi ENTER vuelve al menu principal. No se vuelven a lanzar oleadas.
+            if (!partidaGanada) {
+                partidaGanada = true;
+                jefesVencidos[JEFE_JUEGO] = true;
+                jefeActivo = false;
+                numJefesEncuentro = 0;
+                corazonRoto = false;
+                for (int i = 0; i < NUM_JEFES; i++) {
+                    jefesEncuentro[i] = false;
+                    jefesAbatidos[i] = false;
+                    vidaMaxJefe[i] = 0;
+                }
+                enemigos.n = 0;
+                proyectiles.n = 0;
+                corazones.n = 0;
+                bombas.n = 0;
+                muros.n = 0;
+                avisos.n = 0;
+                serpiente.activa = false;
+                cineFase = -1;
+                estados.victoria();
+            }
         }
     }
     else {
@@ -3445,6 +4509,8 @@ void GameEngine::actualizarAudio() {
         case E_MENU:
         case E_OPCIONES:
         case E_CREDITOS:
+        case E_PASSWORD:
+        case E_DEBUG:
         case E_FIN:
         case E_VICTORIA:
             audio.reproducirMusica(Audio::MUSICA_MENU);
@@ -3478,15 +4544,24 @@ void GameEngine::pintar() {
     else if (e == E_CREDITOS) {
         HUDManager::creditos(render);
     }
+    else if (e == E_PASSWORD) {
+        HUDManager::password(render, passwordEntrada, passwordError, passwordCuadro);
+    }
+    else if (e == E_DEBUG) {
+        HUDManager::debugMenu(render, configDebug, debugSeccion, debugSel,
+            debugEditandoOleada, debugBufferOleada, debugMensaje, debugCuadro);
+    }
     else if (e == E_VICTORIA) {
         HUDManager::victoria(render, puntaje);
     }
     else {
         bool cine = (e == E_CINE);
+        render.centrarCamara(aCelda(jugador.pos[0]), aCelda(jugador.pos[1]));
         DatosHUD d;
         d.vida = jugador.vida < 0 ? 0 : jugador.vida;
         d.vidaMax = jugador.vidaMax;
-        d.oleada = oleadas.oleadaActual();
+        d.vidaInfinita = jugador.vidaInfinita;
+        d.oleada = oleadas.oleadaActualLL();
         d.enemigos = (int)enemigos.n;
         d.puntaje = puntaje;
         d.mapa = jefeActivo ? "Arena del Jefe" : nombreMapa(mapa);
@@ -3494,12 +4569,19 @@ void GameEngine::pintar() {
         d.escudo = efectos.escudo;
         d.escudoListo = efectos.escudoListo;
         d.escudoTimer = efectos.escudoTimer;
-        // En la llegada del jefe final todavia no hay corazon: sin barra de jefe.
-        d.jefe = jefeActivo && !(jefeActual == JEFE_JUEGO && cineFase == 0);
-        d.jefeVida = 0;
-        d.jefeVidaMax = VIDA_JEFE;
-        d.jefeNombre = nullptr;
-        if (d.jefe) vidaDelJefe(d.jefeVida, d.jefeVidaMax, &d.jefeNombre);
+        d.modoPurgatorio = (modo == MODO_PURGATORIO);
+        // Hasta MAX_BARRAS_JEFE barras, una por jefe aun vivo del encuentro.
+        d.nJefes = 0;
+        for (int id = 0; id < NUM_JEFES && d.nJefes < MAX_BARRAS_JEFE; id++) {
+            if (!jefesEncuentro[id] || jefesAbatidos[id]) continue;
+            if (id == JEFE_JUEGO && cineFase == 0) continue;   // aun no aparece el corazon
+            int v = 0, vm = 0;
+            if (!vidaDeJefe(id, v, vm)) continue;
+            d.jefes[d.nJefes].nombre = nombreJefe(id);
+            d.jefes[d.nJefes].vida = v;
+            d.jefes[d.nJefes].vidaMax = vm;
+            d.nJefes++;
+        }
 
         render.pintarArena(arena, rojoBorde);
         if (!(cine && cineFase == 1)) {
@@ -3517,7 +4599,7 @@ void GameEngine::pintar() {
             HUDManager::dialogo(render, lineas, cineLinea);
         }
         if (e == E_PAUSA) HUDManager::pausa(render);
-        if (e == E_TIENDA) HUDManager::tienda(render, tienda, rondasCompletadas, oleadas.oleadaActual() + 1);
+        if (e == E_TIENDA) HUDManager::tienda(render, tienda, rondasCompletadas, oleadas.oleadaActualLL() + 1);
         if (e == E_FIN) HUDManager::derrota(render, d);
     }
 }
